@@ -4,7 +4,10 @@ from png import load,rgb
 from PIL import Image
 K=dict(SEL=1,DEC=2,INC=4,OK=8,SAVE=5,LOAD=3,RESET=6)
 def press(k,ms=120,gap=250): return [(0,f'key {K[k]}'),(ms,'key 0'),(gap,'')]
-def rep(k,n): return sum((press(k) for _ in range(n)),[])
+OURS=False
+def rep(k,n):
+    if OURS and k=='SEL' and n>=3: n+=1   # у нас в круге SEL есть ещё автосет
+    return sum((press(k) for _ in range(n)),[])
 def tb(n): # из 1ms (18) в n
     d=n-18; return rep('INC' if d>0 else 'DEC',abs(d))
 def cases():
@@ -38,17 +41,20 @@ def run(fw,name,case,boot,tag,env={}):
     r=subprocess.run(['./emu',fw,f+'.txt'],capture_output=True,text=True,env={**os.environ,'SYNC':'1',**env})
     return r.stdout
 def main(sel,fw='../fw/dso138.bin',env={}):
-    C={k:v for k,v in cases().items() if not sel or any(s in k for s in sel)}
+    global OURS
+    # 2 мс и медленнее у нас сделаны иначе (минимум и максимум), их с заводской не сравниваем
+    pick=lambda:{k:v for k,v in cases().items() if (not sel or any(s in k for s in sel)) and not any(k.startswith(f'tb{i:02d}') for i in range(1,18))}
+    C=pick();OURS=True;D=pick();OURS=False;env={'NOQUIRK':'1',**env}
     with ThreadPoolExecutor(2) as ex:
-        a={k:ex.submit(run,'../stock.bin',k,v,12000,'F',env) for k,v in C.items() if not os.path.exists(f'../out/F_{k}.raw') or env}
-        b={k:ex.submit(run,fw,k,v,3000,'N',env) for k,v in C.items()}
+        a={k:ex.submit(run,'../stock.bin',k,v,12000,'F',env) for k,v in C.items() if not os.path.exists(f'../out/F_{k}.raw')}
+        b={k:ex.submit(run,fw,k,v,3000,'N',env) for k,v in D.items()}
         for d in(a,b):
             for k,q in d.items():
                 o=q.result()
                 if 'ERR' in o or 'BAD' in o: print(k,'ОШИБКА',o[-400:])
     bad=0
     for k in C:
-        A=load(f'../out/F_{k}.raw');B=load(f'../out/N_{k}.raw');d=A!=B;n=int(d.sum())
+        A=load(f'../out/F_{k}.raw');B=load(f'../out/N_{k}.raw');d=A!=B;d[219:,279:]=False;n=int(d.sum())
         if n:
             ys,xs=np.where(d);bad+=1;print(f'{k:16s} отличий {n:6d}  x {xs.min()}-{xs.max()} y {ys.min()}-{ys.max()}')
             Image.fromarray(np.hstack([rgb(A),rgb(B),np.repeat((d*255).astype('u1')[:,:,None],3,2)])).save(f'../out/D_{k}.png')

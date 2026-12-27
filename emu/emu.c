@@ -13,7 +13,7 @@ static u32 R[0x30000/4];            // 0x40000000
 #define REG(a) R[((a)-0x40000000)/4]
 static u32 iser[8],stk[4]; static u64 stk_last; static int stk_flag; static int pend_stk;
 static int adon1,adon2,cal1,cal2;
-static u32 dma_rel; static double tim2_ph; static int pa8;
+static int extra;static u32 dma_rel; static double tim2_ph; static int pa8;
 static u64 nsamp,ntrig; static u32 irqcnt[64];
 static int keys=0; // 1 SEL 2 - 4 + 8 OK
 static int sw[4]={0,0x600,0x600,0xA00}; // ADC2 каналы 1,2,3
@@ -81,11 +81,11 @@ static void wr_cb(uc_engine*u,u64 off,unsigned sz,u64 val,void*d){u32 a=0x400000
  case 0x40012400:REG(w)&=v;return; case 0x40012800:REG(w)&=v;return;
  case 0x40020004:REG(0x40020000)&=~v; if(v&1)REG(0x40020000)&=~0xfu;return;
  case 0x40020000:return;
- case 0x40012408:if((v&4)&&!cal1){static int d1;if(!d1)cal1=1;d1=1;}REG(w)=v&~0xcu;return;
+ case 0x40012408:if((v&4)&&!cal1){static int d1;if(!d1)cal1=1;d1=1;} if(!getenv("NOQUIRK")&&(v&1)&&(v&~0xcu)==REG(w)){extra=1;}REG(w)=v&~0xcu;return;
  case 0x40012808:{static int done;if((v&4)&&!done){done=1;cal2=1;REG(w)=v&~0xcu;return;}v&=~0xcu;}
    if((v&1)&&(REG(w)&1)){int ch=REG(0x40012834)&31;REG(0x4001284c)=ch<4?sw[ch]:0;REG(0x40012800)|=2;}REG(w)=v;return;
  case 0x40022010:REG(w)=v;if((v&0x42)==0x42){erase(REG(0x40022014));REG(w)=v&~0x40u;}return;
- case 0x40020008:if((v&1)&&!(REG(w)&1))dma_rel=REG(0x4002000c);break;
+ case 0x40020008:if((v&1)&&!(REG(w)&1)){dma_rel=REG(0x4002000c); if(extra&&(REG(0x40012408)&0x100)){extra=0;int a=signal_at(0);u16 h=a;uc_mem_write(uc,REG(0x40020014),&h,2);REG(0x4002000c)--;}}break;
  case 0x4002000c:dma_rel=v;break;
  case 0x40012c14:case 0x40000014:return;
  }
@@ -147,12 +147,13 @@ int main(int c,char**v){ // emu fw.bin script [lcdlog]
  uc_mmio_map(uc,0x40000000,0x30000,rd_cb,0,wr_cb,0);uc_mmio_map(uc,0xE000E000,0x1000,sys_r,0,sys_w,0);
  uc_hook h;uc_hook_add(uc,&h,UC_HOOK_MEM_INVALID,bad,0,1,0);
  u32 sp=*(u32*)flash,pc=*(u32*)(flash+4)&~1u;uc_reg_write(uc,UC_ARM_REG_SP,&sp);
- const int N=60; FILE*s=fopen(v[2],"r");char ln[256];
+ int N=60;u32 rnd=1; // шаг меняется, иначе он может совпасть с длиной цикла программы и прерывания не пройдут
+ FILE*s=fopen(v[2],"r");char ln[256];
  while(!stop_req&&fgets(ln,256,s)){char cm[32],a1[128]="",a2[32]="",a3[32]="",a4[32]="";double ms;
   if(sscanf(ln,"%lf %31s %127s %31s %31s %31s",&ms,cm,a1,a2,a3,a4)<2||ln[0]=='#')continue;
   u64 tgt=now+(u64)(ms*72000);
   while(now<tgt&&!stop_req){
-   run(&pc,0x10000000,N);
+   rnd=rnd*1103515245+12345;N=50+(rnd>>16)%17;run(&pc,0x10000000,N);
    adv((u32)(N*CPI));
    if(pc==0x10000000&&inirq){ // выход из прерывания
      static const int rg[]={UC_ARM_REG_R0,UC_ARM_REG_R1,UC_ARM_REG_R2,UC_ARM_REG_R3,UC_ARM_REG_R12,UC_ARM_REG_LR,UC_ARM_REG_SP,UC_ARM_REG_XPSR};
