@@ -1,0 +1,38 @@
+#pragma once
+#include <stdint.h>
+typedef volatile uint32_t vu32;
+#define REG(a) (*(vu32*)(a))
+#define REG16(a) (*(volatile uint16_t*)(a))
+typedef struct{vu32 CRL,CRH,IDR,ODR,BSRR,BRR,LCKR;}GPIO;
+#define GPIOA ((GPIO*)0x40010800)
+#define GPIOB ((GPIO*)0x40010C00)
+#define GPIOC ((GPIO*)0x40011000)
+#define GPIOD ((GPIO*)0x40011400)
+typedef struct{vu32 CR1,CR2,SMCR,DIER,SR,EGR,CCMR1,CCMR2,CCER,CNT,PSC,ARR,RCR,CCR1,CCR2,CCR3,CCR4,BDTR,DCR,DMAR;}TIM;
+#define TIM1 ((TIM*)0x40012C00)
+#define TIM2 ((TIM*)0x40000000)
+#define TIM3 ((TIM*)0x40000400)
+#define TIM4 ((TIM*)0x40000800)
+typedef struct{vu32 SR,CR1,CR2,SMPR1,SMPR2,JOFR[4],HTR,LTR,SQR1,SQR2,SQR3,JSQR,JDR[4],DR;}ADC;
+#define ADC1 ((ADC*)0x40012400)
+#define ADC2 ((ADC*)0x40012800)
+#define DMA_ISR REG(0x40020000)
+#define DMA_IFCR REG(0x40020004)
+typedef struct{vu32 CCR,CNDTR,CPAR,CMAR;}DMACH;
+#define DMA1_1 ((DMACH*)0x40020008)
+#define RCC_CR REG(0x40021000)
+#define RCC_CFGR REG(0x40021004)
+#define RCC_AHBENR REG(0x40021014)
+#define RCC_APB2ENR REG(0x40021018)
+#define RCC_APB1ENR REG(0x4002101C)
+#define AFIO_MAPR REG(0x40010004)
+#define FL_ACR REG(0x40022000)
+#define FL_KEYR REG(0x40022004)
+#define FL_SR REG(0x4002200C)
+#define FL_CR REG(0x40022010)
+#define FL_AR REG(0x40022014)
+#define ST_CTRL REG(0xE000E010)
+#define ST_LOAD REG(0xE000E014)
+#define ST_VAL REG(0xE000E018)
+#define NVIC_ISER0 REG(0xE000E100)
+#define SCB_VTOR REG(0xE000ED08)
