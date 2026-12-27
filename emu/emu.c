@@ -12,7 +12,8 @@ static u16 fb[240][320]; static u64 lcdpix; static u32 lcdid=0x9341;
 static u32 R[0x30000/4];            // 0x40000000
 #define REG(a) R[((a)-0x40000000)/4]
 static u32 iser[8],stk[4]; static u64 stk_last; static int stk_flag; static int pend_stk;
-static int adon1,adon2,cal1,cal2;
+static int adon1,adon2,cal1,cal2;static int conv1,conv2;static u32 stuck1,stuck2; // замер до калибровки вешает её, как на приборе
+
 static int extra;static u32 dma_rel; static double tim2_ph; static int pa8;
 static u64 nsamp,ntrig; static u32 irqcnt[64];
 static int keys=0; // 1 SEL 2 - 4 + 8 OK
@@ -62,8 +63,8 @@ static u64 rd_cb(uc_engine*u,u64 off,unsigned sz,void*d){u32 a=0x40000000+(u32)o
  case 0x40010c0c:v=odrB;break;case 0x4001100c:v=odrC;break;case 0x4001080c:v=odrA;break;
  case 0x40011008:v=odrC&0xe000;break;
  case 0x40011408:v=3;break;
- case 0x40012408:if(cal1){cal1--; v|=4;}else v&=~0xcu;break;
- case 0x40012808:if(cal2){cal2--; v|=4;}else v&=~0xcu;break;
+ case 0x40012408:v|=stuck1;if(stuck1)v&=~(0xcu&~stuck1);else if(cal1){cal1--; v|=4;}else v&=~0xcu;break;
+ case 0x40012808:v|=stuck2;if(stuck2)v&=~(0xcu&~stuck2);else if(cal2){cal2--; v|=4;}else v&=~0xcu;break;
  case 0x4001244c:REG(0x40012400)&=~2u;break;
  case 0x4001284c:REG(0x40012800)&=~2u;break;
  }
@@ -81,7 +82,12 @@ static void wr_cb(uc_engine*u,u64 off,unsigned sz,u64 val,void*d){u32 a=0x400000
  case 0x40012400:REG(w)&=v;return; case 0x40012800:REG(w)&=v;return;
  case 0x40020004:REG(0x40020000)&=~v; if(v&1)REG(0x40020000)&=~0xfu;return;
  case 0x40020000:return;
- case 0x40012408:if((v&4)&&!cal1){static int d1;if(!d1)cal1=1;d1=1;} if(!getenv("NOQUIRK")&&(v&1)&&(v&~0xcu)==REG(w)){extra=1;}REG(w)=v&~0xcu;return;
+ case 0x4002100c:if(v&0x200){conv1=0;stuck1=0;for(u32 a=0x40012400;a<0x40012450;a+=4)REG(a)=0;}
+   if(v&0x400){conv2=0;stuck2=0;for(u32 a=0x40012800;a<0x40012850;a+=4)REG(a)=0;}REG(w)=v;return;
+ case 0x40012408:if((v&0xc)&~REG(w)&&(conv1||getenv("CALBAD")))stuck1|=v&0xc;
+   if((v&1)&&(v&0x100000)&&!(REG(w)&0x100000))conv1=1;              // включение внешнего запуска даёт фронт и замер
+   if((v&1)&&(REG(w)&1)&&(v&~0xcu)==REG(w)&&!(v&0xc)){conv1=1;REG(0x4001244c)=stuck1?0:2048;REG(0x40012400)|=2;}
+   if((v&4)&&!cal1){static int d1;if(!d1)cal1=1;d1=1;} if(!getenv("NOQUIRK")&&(v&1)&&(v&~0xcu)==REG(w)){extra=1;}REG(w)=v&~0xcu;return;
  case 0x40012808:{static int done;if((v&4)&&!done){done=1;cal2=1;REG(w)=v&~0xcu;return;}v&=~0xcu;}
    if((v&1)&&(REG(w)&1)){int ch=REG(0x40012834)&31;REG(0x4001284c)=ch<4?sw[ch]:0;REG(0x40012800)|=2;}REG(w)=v;return;
  case 0x40022010:REG(w)=v;if((v&0x42)==0x42){erase(REG(0x40022014));REG(w)=v&~0x40u;}return;
@@ -101,7 +107,7 @@ static void sys_w(uc_engine*u,u64 off,unsigned sz,u64 v,void*d){u32 w=off&~3;
  else if(w>=0x100&&w<0x120)iser[(w-0x100)/4]|=v;else if(w>=0x180&&w<0x1a0)iser[(w-0x180)/4]&=~v;}
 // ---- время
 static void trig(double t);
-static void sample(double t){if(need0){need0=0;t0=t;runs=0;}runs++;int a=signal_at(t+1e-9);
+static void sample(double t){conv1=1;if(need0){need0=0;t0=t;runs=0;}runs++;int a=stuck1?0:signal_at(t+1e-9);
  // АЦП1 от TIM2 CC2
  u32 c2=REG(0x40012408);
  if((c2&1)&&(c2&0x100000)){REG(0x4001244c)=a;nsamp++;

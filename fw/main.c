@@ -428,15 +428,27 @@ static void hw_init(void){
  TIM4->CR1=0x80;TIM4->CCMR2=0x6060;TIM4->CCER=0x1100;TIM4->PSC=0;TIM4->ARR=0xFFF;TIM4->CCR3=0x7FF;TIM4->CCR4=0x3FF;TIM4->CR1=0x81;}
 // ждём, пока бит сбросится, но не вечно; 1 = не дождались
 static int bit_wait(vu32*r,uint32_t b){for(int i=0;i<200000;i++)if(!(*r&b))return 0;return 1;}
-static int adc_cal(ADC*a){delay_ms(2);a->CR2|=8;int e=bit_wait(&a->CR2,8);a->CR2|=4;return e|bit_wait(&a->CR2,4);}
+static void adc_reset(uint32_t b){RCC_APB2RSTR|=b;for(volatile int i=0;i<20;i++);RCC_APB2RSTR&=~b;for(volatile int i=0;i<20;i++);}
+// Запуск АЦП. Калибровка только до первого замера и без внешнего запуска: после замера она зависает навсегда.
+// Не вышло - сбрасываем АЦП и пробуем ещё, в крайнем случае работаем без калибровки.
+// 0 = в порядке, 1 = работает без калибровки, 2 = не отвечает
+static int adc_start(ADC*a,uint32_t rst){
+ for(int k=0;k<6;k++){
+  adc_reset(rst);a->CR1=0;a->SMPR2=0;a->SQR1=0;a->SQR3=0;a->CR2=1;delay_ms(2);
+  int e=0;
+  if(k<5){a->CR2=1|8;e=bit_wait(&a->CR2,8);if(!e){a->CR2=1|4;e=bit_wait(&a->CR2,4);}}
+  if(e)continue;
+  a->CR2=1;                                  // пробный замер
+  for(int i=0;i<10000;i++)if(a->SR&2){(void)a->DR;a->SR=0;return k==5;}}
+ return 2;}
 static int cap_init(void){
  // TIM2 задаёт темп, TIM1 считает точки и ловит триггер на PA8
  TIM1->CR1=0x80;TIM1->SMCR=0x17;TIM1->CCMR1=0x3001;TIM1->CCER=0x11;TIM1->PSC=0;TIM1->ARR=0xFFFF;TIM1->CR1=0x81;
  TIM2->CR1=0x80;TIM2->CR2=0x50;TIM2->CCMR1=0x6000;TIM2->CCER=0x10;TIM2->PSC=8;TIM2->ARR=9;TIM2->CCR2=5;
- ADC1->CR1=0;ADC1->CR2=0x160101;int e=adc_cal(ADC1);ADC1->SMPR2=0;ADC1->SQR3=0;
- ADC2->CR1=0;ADC2->CR2=1;e|=adc_cal(ADC2)*2;
+ int e1=adc_start(ADC1,0x200),e2=adc_start(ADC2,0x400);
+ ADC1->CR2=0x160101;                         // внешний запуск от TIM2 включаем только теперь
  DMA1_1->CPAR=0x4001244C;DMA1_1->CMAR=(uint32_t)raw;DMA1_1->CNDTR=N;DMA1_1->CCR=0x25A0;
- NVIC_ISER0=1u<<11|1u<<27;return e;}
+ NVIC_ISER0=1u<<11|1u<<27;return e1|e2<<4;}
 int main(void){
  hw_init();__asm volatile("cpsie i");
  lcd_init();
@@ -448,8 +460,8 @@ int main(void){
  lcd_text(112,180,"1",C_GREEN,0);
  if((~GPIOB->IDR>>12&15)==1){fl_unlock();fl_erase(PG_SET);fl_erase(PG_SET+1024);lcd_text(24,210,"Reset settings",C_ORANGE,0);} // SEL при включении
  set_load();set_level_pwm();lcd_text(128,180,"2",C_GREEN,0);
- int e=cap_init();lcd_text(144,180,"3",C_GREEN,0);
- if(e){lcd_text(24,210,e&1?"ADC1 calibration error":"ADC2 calibration error",C_RED,0);delay_ms(3000);}
+ int e=cap_init();lcd_text(144,180,"3",e?C_ORANGE:C_GREEN,0); // оранжевая: АЦП работает без калибровки
+ if(e&0x22){lcd_text(24,210,e&2?"ADC1 error":"ADC2 error",C_RED,0);delay_ms(3000);}
  T=S.tb;for(int i=0;i<N;i++)F[i]=0;
  delay_ms(700);
  update(D_CLEAR|D_PANEL);cap_start=1;
