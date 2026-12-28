@@ -44,7 +44,7 @@
 #define SLOT_MAX 0x20000u /* данные до 128 КБ */
 #define SLOT_SZ  0x21000u /* плюс сектор заголовка */
 #define SMAGIC   0x534C4F54u
-enum { S_WORK, S_BACK, S_N };
+enum { S_WORK, S_N };
 typedef struct { uint32_t magic, len, addr, when; char name[48], md5[36]; } slot_t;
 typedef struct {          /* что узнали о чипе */
   uint8_t  ok, rdp, halted, swapped, same;
@@ -55,7 +55,7 @@ typedef struct {          /* что узнали о чипе */
 typedef bool (*sink_t)(uint32_t off, const uint8_t *b, uint32_t n);
 typedef struct { char ver[16], md5[36], date[20], about[120]; uint32_t size; } gh_t;
 #define NFW 12
-enum { J_NONE, J_CONNECT, J_FLASH, J_RESTORE, J_VERIFY, J_ERASE, J_UNLOCK, J_RESET, J_HALT, J_RUN, J_CHECK, J_DSO, J_OTA, J_LIST };
+enum { J_NONE, J_CONNECT, J_FLASH, J_FREE, J_VERIFY, J_ERASE, J_UNLOCK, J_RESET, J_HALT, J_RUN, J_CHECK, J_DSO, J_OTA, J_LIST };
 
 static chip_t  chip;
 static gh_t    ghEsp, fw[NFW];                 /* fw: прошивки DSO на GitHub, новые сверху */
@@ -385,17 +385,6 @@ static void which(void)
     chip.same = 2;
   }
 }
-static bool backup(void)
-{
-  uint32_t n = chip.kb * 1024u; if (n > SLOT_MAX) n = SLOT_MAX;
-  if (!sbegin(S_BACK)) return false;
-  for (uint32_t o = 0; o < n; o += 1024) {
-    say(5 + 20 * o / n, "Сохраняю копию того, что стоит сейчас");
-    if (!rd(FBASE + o, wb, 256)) return fail("Не прочиталась старая прошивка. Ничего не стёрто");
-    if (!sput(S_BACK, o, wb, 1024)) return false;
-  }
-  return send_(S_BACK, n, FBASE, "копия перед прошивкой");
-}
 /* 0 совпадает, иначе число отличий и адрес первого */
 static bool compare(int s, uint32_t *cnt, uint32_t *first, int p0, int p1)
 {
@@ -413,7 +402,7 @@ static bool compare(int s, uint32_t *cnt, uint32_t *first, int p0, int p1)
 static bool check_file(int s)
 {
   const slot_t *h = &slots[s];
-  if (!h->len) return fail(s == S_BACK ? "Копии ещё нет" : "Файл не загружен");
+  if (!h->len) return fail("Файл не загружен");
   if (h->addr < FBASE || h->addr & 3 || h->addr + h->len > FBASE + chip.kb * 1024u)
     return fail("Файл не помещается: адрес 0x%08X, размер %u, а у чипа %u КБ", (unsigned)h->addr, (unsigned)h->len, chip.kb);
   return true;
@@ -426,9 +415,6 @@ static bool do_flash(int s)
   if (!reset_halt()) return false;
   if (!compare(s, &cnt, &first, 2, 5)) return false;
   if (!cnt) { reset_run(); which(); return good("Эта прошивка уже стоит, ничего не менял"); }
-  /* копию не делаем, если прошлая запись оборвалась: в чипе сейчас мусор, а в копии хорошая */
-  bool dirty = prefs.getBool("dirty", false);
-  if (s != S_BACK && !dirty && !backup()) { reset_run(); return false; }
   prefs.putBool("dirty", true);
   if (!funlock()) return false;
   const slot_t *h = &slots[s];
@@ -467,7 +453,6 @@ static bool do_erase(void)
   if (!begin_chip() || !f103()) return false;
   if (chip.rdp) return fail("На чипе включена защита от чтения. Сначала её надо снять");
   if (!reset_halt()) return false;
-  if (!prefs.getBool("dirty", false) && !backup()) { reset_run(); return false; }
   prefs.putBool("dirty", true);
   if (!funlock()) return false;
   if (!eraseTo) {
@@ -476,11 +461,12 @@ static bool do_erase(void)
   } else {
     uint32_t a = eraseFrom & ~(chip.page - 1u);
     if (a < FBASE || eraseTo > FBASE + chip.kb * 1024u || a >= eraseTo) return fail("Неправильные адреса");
-    for (; a < eraseTo; a += chip.page) { say(50, "Стираю 0x%08X", (unsigned)a); if (!ferase(a)) return false; }
+    for (; a < eraseTo; a += chip.page) { say(100 * (a - (eraseFrom & ~(chip.page - 1u))) / (eraseTo - eraseFrom), "Стираю 0x%08X", (unsigned)a); if (!ferase(a)) return false; }
   }
   w32(F_CR, 0x80);
-  chip.same = 2;
-  return good("Стёрто. Прежнее содержимое сохранено в копии");
+  prefs.putBool("dirty", false);
+  chip.same = 0;
+  return good(!eraseTo ? "Чип стёрт полностью. Теперь поставь прошивку" : eraseFrom == FBASE && eraseTo == FBASE + 0xE000 ? "Прошивка стёрта, калибровка и настройки остались. Теперь поставь прошивку" : "Страницы стёрты");
 }
 static bool do_unlock(void)
 {
@@ -636,7 +622,6 @@ static void worker(void *)
     switch (j) {
       case J_CONNECT: if (begin_chip()) { which(); good("DSO на связи"); } break;
       case J_FLASH:   do_flash(S_WORK); break;
-      case J_RESTORE: do_flash(S_BACK); break;
       case J_VERIFY:  do_verify(); break;
       case J_ERASE:   do_erase(); break;
       case J_UNLOCK:  do_unlock(); break;
@@ -741,8 +726,8 @@ static const char index_html[] =
   "<div class=\"b\"><h2>Прошивки DSO на GitHub</h2><div id=\"gd\"></div><button class=\"q\" id=\"dl\">Обновить список</button></div></div><div>\n"
   "<div class=\"b\"><h2>Прошить свой файл</h2><input type=\"file\" id=\"f\" accept=\".bin,.hex\"><div id=\"ab\"><label>Адрес для .bin</label><input id=\"fa\" value=\"0x08000000\"></div><div id=\"fi\" class=\"m\" style=\"margin-top:8px\"></div>\n"
   "<button id=\"fl\">Прошить</button><button class=\"q\" id=\"ve\">Только сравнить с чипом</button></div>\n"
-  "<div class=\"b\"><h2>Копия прежней прошивки</h2><div id=\"bk\" class=\"m\"></div><div class=\"w2\"><button id=\"rs\">Вернуть как было</button><button class=\"q\" id=\"bd\">Скачать копию</button></div><button class=\"q\" id=\"cd\">Скачать то, что в чипе сейчас</button></div>\n"
-  "<div class=\"b\"><details><summary>Стирание и защита</summary><button class=\"x\" id=\"er\">Стереть весь чип</button><div class=\"w2\"><div><label>С адреса</label><input id=\"ea\" value=\"0x08000000\"></div><div><label>До адреса</label><input id=\"eb\" value=\"0x08000400\"></div></div><button class=\"x\" id=\"ep\">Стереть эти страницы</button><button class=\"x\" id=\"ul\">Снять защиту от чтения</button></details></div></div></div>\n"
+  "<div class=\"b\"><h2>Сохранить то, что в чипе</h2><button class=\"q\" id=\"cd\">Скачать файлом .bin</button></div>\n"
+  "<div class=\"b\"><details><summary>Стирание и защита</summary><button class=\"x\" id=\"er\">Стереть чип</button><div id=\"eq\" style=\"display:none\"><div style=\"margin-top:10px\">Что стираем?</div><div class=\"w2\"><button id=\"e1\">Оставить калибровку</button><button class=\"x\" id=\"e2\">Стереть полностью</button></div><div class=\"m\" style=\"margin-top:6px\">Вместе с калибровкой остаются настройки и сохранённая волна.</div></div><div class=\"w2\"><div><label>С адреса</label><input id=\"ea\" value=\"0x08000000\"></div><div><label>До адреса</label><input id=\"eb\" value=\"0x08000400\"></div></div><button class=\"x\" id=\"ep\">Стереть эти страницы</button><button class=\"x\" id=\"ul\">Снять защиту от чтения</button></details></div></div></div>\n"
   "<div id=\"tb\" style=\"display:none\"><div class=\"b\"><h2>Память чипа</h2><div class=\"m\">DSO при этом продолжает работать.</div><div class=\"w2\"><div><label>Адрес</label><input id=\"ma\" value=\"0x08000000\"></div><div><label>Байт</label><input id=\"mn\" value=\"256\"></div></div>\n"
   "<div class=\"w3\"><button class=\"q\" data-m=\"0x08000000\">Программа</button><button class=\"q\" data-m=\"0x0800F000\">Настройки</button><button class=\"q\" data-m=\"0x20000000\">Оперативная</button></div><div class=\"w2\"><button id=\"mr\">Прочитать</button><button class=\"q\" id=\"ml\">Обновлять вживую</button></div><pre id=\"mx\" style=\"display:none\"></pre></div>\n"
   "<div class=\"b\"><h2>Переменные вживую</h2><div id=\"vl\"></div><div class=\"w3\"><input id=\"va\" placeholder=\"0x20000000\"><select id=\"vt\"><option value=\"u32\">u32</option><option value=\"i32\">i32</option><option value=\"u16\">u16</option><option value=\"i16\">i16</option><option value=\"u8\">u8</option><option value=\"f32\">float</option></select><input id=\"vn\" placeholder=\"имя\"></div><button class=\"q\" id=\"vb\">Добавить</button></div></div>\n"
@@ -750,7 +735,7 @@ static const char index_html[] =
   "<div id=\"wp\" style=\"display:none\"><label id=\"wn\"></label><input id=\"pw\" type=\"text\" autocomplete=\"off\" autocapitalize=\"off\" placeholder=\"Пароль сети\"><button id=\"wc\">Подключить</button></div><div id=\"wa\" style=\"margin-top:8px\"></div></div>\n"
   "<div class=\"b\"><h2>Прошивка ESP</h2><div id=\"ge\" class=\"m\"></div><button class=\"q\" id=\"ck\">Проверить обновление</button><button id=\"ot\">Обновить ESP</button></div></div>\n"
   "<script>\n"
-  "const $=i=>document.getElementById(i),J={con:1,flash:2,rest:3,ver:4,erase:5,unl:6,check:10,dso:11,ota:12,list:13};let S=null,tab='a',fail=0,F=null,pick=null,live=0,lock=0,build='',wasB=0,V=[];\n"
+  "const $=i=>document.getElementById(i),J={con:1,flash:2,ver:4,erase:5,unl:6,check:10,dso:11,ota:12,list:13};let S=null,tab='a',fail=0,F=null,pick=null,live=0,lock=0,build='',wasB=0,V=[];\n"
   "try{V=JSON.parse(localStorage.v||'[]')}catch(e){}\n"
   "const esc=t=>String(t).replace(/[<>&\"]/g,c=>'&#'+c.charCodeAt(0)+';'),hx=(v,n)=>(v>>>0).toString(16).toUpperCase().padStart(n,'0'),kb=n=>n<1024?n+' байт':(n/1024).toFixed(1)+' КБ',wh=t=>t?new Date(t*1000).toLocaleString('ru-RU',{day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit'}):'время неизвестно';\n"
   "const DEV={0x410:'STM32F103 (средний)',0x412:'STM32F103 (малый)',0x414:'STM32F103 (большой)',0x418:'STM32F105/107',0x420:'STM32F100',0x428:'STM32F100 (большой)'};\n"
@@ -759,12 +744,11 @@ static const char index_html[] =
   "function show(t){tab=t;['a','b','c'].forEach(i=>$('t'+i).style.display=i==t?'':'none');document.querySelectorAll('#tabs button').forEach(b=>b.className=b.dataset.t==t?'n':'')}\n"
   "document.querySelectorAll('#tabs button').forEach(b=>b.onclick=()=>show(b.dataset.t));show('a');\n"
   "$('con').onclick=()=>run(J.con);document.querySelectorAll('[data-j]').forEach(b=>b.onclick=()=>run(b.dataset.j));\n"
-  "let gt='',asked=0;$('dl').onclick=()=>run(J.list);function put(i){let f=S.fw[i];if(confirm('Поставить в DSO прошивку '+f.v+' от '+f.d+'?\\n\\n'+f.t+'\\n\\nТо, что стоит сейчас, сохранится в копию.'))run(J.dso,'&m='+f.md5)}\n"
-  "$('rs').onclick=()=>{let b=S.slot[1];if(confirm('Вернуть в DSO копию от '+wh(b.when)+'?'))run(J.rest)};$('bd').onclick=()=>location='/slot?s=1';\n"
+  "let gt='',asked=0;$('dl').onclick=()=>run(J.list);function put(i){run(J.dso,'&m='+S.fw[i].md5)}\n"
   "$('cd').onclick=()=>{if(!S.chip.ok){alert('Сначала нажми «Подключиться»');return}location='/mem?f=1&a=0x08000000&n='+S.chip.kb*1024};\n"
-  "$('er').onclick=()=>{if(confirm('Стереть весь чип?\\n\\nDSO перестанет работать, пока его снова не прошьёшь. Копия сохранится.'))run(J.erase,'&a=0&b=0')};\n"
-  "$('ep').onclick=()=>{let a=+$('ea').value,b=+$('eb').value;if(!(a>=0x08000000&&b>a)){alert('Неправильные адреса');return}if(confirm('Стереть с '+$('ea').value+' до '+$('eb').value+'?'))run(J.erase,'&a='+a+'&b='+b)};\n"
-  "$('ul').onclick=()=>{if(confirm('Снять защиту от чтения?\\n\\nЧип при этом полностью сотрётся, прочитать его содержимое нельзя.'))run(J.unl)};\n"
+  "$('er').onclick=()=>{$('eq').style.display=$('eq').style.display?'':'none'};$('e1').onclick=()=>{$('eq').style.display='none';run(J.erase,'&a=0x08000000&b=0x0800E000')};$('e2').onclick=()=>{$('eq').style.display='none';run(J.erase,'&a=0&b=0')};\n"
+  "$('ep').onclick=()=>{let a=+$('ea').value,b=+$('eb').value;if(!(a>=0x08000000&&b>a)){alert('Неправильные адреса');return}run(J.erase,'&a='+a+'&b='+b)};\n"
+  "$('ul').onclick=()=>{if(confirm('Снять защиту от чтения?\\n\\nЧип при этом полностью сотрётся, вместе с калибровкой.'))run(J.unl)};\n"
   "/* файлы */\n"
   "function hex(t){let base=0,seg=[],lo=1/0,hi=0;for(let[l,s]of t.split(/\\r?\\n/).entries()){s=s.trim();if(!s)continue;let bad=()=>{throw'Ошибка в .hex, строка '+(l+1)};if(s[0]!=':'||s.length%2==0||s.length<11||/[^0-9a-f]/i.test(s.slice(1)))bad();let b=s.slice(1).match(/../g).map(x=>parseInt(x,16));if(b.reduce((a,x)=>a+x,0)&255||b.length!=b[0]+5)bad();let a=b[1]<<8|b[2],d=b.slice(4,-1);if(b[3]==0){let p=base+a;seg.push([p,d]);lo=Math.min(lo,p);hi=Math.max(hi,p+d.length)}else if(b[3]==4)base=(d[0]<<8|d[1])*65536;else if(b[3]==2)base=(d[0]<<8|d[1])*16;else if(b[3]==1)break}\n"
   "if(!seg.length)throw'В файле нет данных';lo&=~3;if(hi-lo>131072)throw'В .hex данные разбросаны больше чем на 128 КБ';let o=new Uint8Array(hi-lo).fill(255);seg.forEach(([p,d])=>o.set(d,p-lo));return{a:lo,d:o}}\n"
@@ -772,8 +756,8 @@ static const char index_html[] =
   "if(F.a==0x08000000&&F.d.length>8){let sp=v.getUint32(0,true),pc=v.getUint32(4,true);if(sp<0x20000000||sp>0x20020000||pc<0x08000000||pc>0x08100000||!(pc&1))w='<br><b class=\"r\">Не похоже на прошивку STM32. Проверь, тот ли это файл.</b>';F.w=w}\n"
   "if(!(F.a>=0x08000000)||F.d.length>131072)throw F.d.length>131072?'Файл больше 128 КБ':'Неправильный адрес';$('fi').innerHTML='Размер '+kb(F.d.length)+', адрес 0x'+hx(F.a,8)+w}catch(e){F=null;$('fi').innerHTML='<b class=\"r\">'+esc(e.message||e)+'</b>'}}\n"
   "$('f').onchange=load;$('fa').onchange=load;\n"
-  "async function file(j,q){if(!F){alert('Сначала выбери файл');return}if(q&&!confirm(q+(F.w?'\\n\\nВНИМАНИЕ: файл не похож на прошивку STM32.':'')))return;try{let t=await post('/up?a='+F.a+'&n='+encodeURIComponent(F.n.slice(-40)),F.d);if(t!='ok'){alert(t);return}}catch(e){alert('Файл не загрузился, нет связи с ESP');return}run(j)}\n"
-  "$('fl').onclick=()=>file(J.flash,'Прошить DSO этим файлом?\\n\\nТо, что стоит сейчас, сохранится в копию.');$('ve').onclick=()=>file(J.ver);\n"
+  "async function file(j,q){if(!F){alert('Сначала выбери файл');return}if(q&&F.w&&!confirm('Файл не похож на прошивку STM32. Всё равно прошить?'))return;try{let t=await post('/up?a='+F.a+'&n='+encodeURIComponent(F.n.slice(-40)),F.d);if(t!='ok'){alert(t);return}}catch(e){alert('Файл не загрузился, нет связи с ESP');return}run(j)}\n"
+  "$('fl').onclick=()=>file(J.flash,1);$('ve').onclick=()=>file(J.ver);\n"
   "/* память */\n"
   "async function mem(a,n){let r=await fetch('/mem?a='+a+'&n='+n);if(!r.ok)throw await r.text();return new DataView(await r.arrayBuffer())}\n"
   "let last=null;async function dump(){let a=(+$('ma').value)>>>0&~3,n=Math.min(+$('mn').value||256,4096);$('mx').style.display='';try{let v=await mem(a>>>0,n),o='';for(let i=0;i<v.byteLength;i+=16){let h='',c='';for(let k=0;k<16;k++){if(i+k>=v.byteLength){h+='   ';continue}let b=v.getUint8(i+k),ch=last&&last.a==a&&i+k<last.v.byteLength&&last.v.getUint8(i+k)!=b;h+=(ch?'<b class=\"y\">'+hx(b,2)+'</b>':hx(b,2))+(k==7?'  ':' ');c+=b>31&&b<127?esc(String.fromCharCode(b)):'.'}o+='<span class=\"m\">'+hx(a+i,8)+'</span>  '+h+' '+c+'\\n'}last={a:a,v:v};$('mx').innerHTML=o}catch(e){$('mx').innerHTML='<b class=\"r\">'+esc(e.message?'Нет связи с ESP':e)+'</b>';live=0;lb()}}\n"
@@ -792,13 +776,13 @@ static const char index_html[] =
   "$('chip').innerHTML=c.ok?'<div class=\"kv\"><span>Чип</span><b>'+(DEV[c.dev]||'код 0x'+hx(c.dev,3))+'</b><span>Память</span><b>'+c.kb+' КБ, страница '+c.page/1024+' КБ</b><span>Прошивка</span><b>'+(c.same==1?'<span class=\"g\">версия '+esc(c.ver)+'</span>':c.same==2?'<span class=\"y\">нет в списке GitHub</span>':'не сверялась')+'</b><span>Процессор</span><b>'+(c.halt?'<span class=\"y\">остановлен</span>':'работает')+'</b><span>Защита чтения</span><b>'+(c.rdp?'<span class=\"r\">включена</span>':'нет')+'</b><span>Номер</span><b style=\"overflow-wrap:anywhere;font-weight:400\">'+c.uid+'</b><span>Связь</span><b>'+c.khz+' кГц'+(c.swap?', <span class=\"y\">DIO и CLK перепутаны, работаю и так</span>':'')+'</b></div>':'Нажми «Подключиться». Провода: DIO на D21, CLK на D22, земля на землю.';\n"
   "let q=S.fw.map((f,i)=>'<div class=\"t\"><span><b>'+esc(f.v)+'</b> <span class=\"m\">'+esc(f.d)+', '+f.kb+' КБ</span>'+(f.t?'<br><span class=\"m\">'+esc(f.t)+'</span>':'')+(c.same==1&&c.ver==f.v?'<br><b class=\"g\">Стоит сейчас</b>':'')+'</span><button style=\"background:#2f7df6;padding:9px 13px\"'+(b||!w.on?' disabled':'')+' onclick=\"put('+i+')\">Поставить</button></div>').join('')||'<div class=\"m\">'+(w.on?'Список ещё не загружен.':'')+'</div>';if(!w.on)q+='<div class=\"y\" style=\"margin-top:6px\">ESP не в домашней сети. Подключи её на вкладке «Связь».</div>';if(q!=gt)$('gd').innerHTML=gt=q;\n"
   "if(w.on&&!b&&!S.fw.length&&!asked&&!S.res){asked=1;setTimeout(()=>run(J.list),0)}\n"
-  "let k=S.slot[1];$('bk').innerHTML=k.len?wh(k.when)+', '+kb(k.len)+(S.dirty?'<br><b class=\"y\">Прошлая прошивка оборвалась. Прошей снова или верни копию.</b>':''):'Копии ещё нет. Она сохранится сама перед первой прошивкой.';$('rs').disabled=b||!k.len;$('bd').disabled=b||!k.len;\n"
+  "if(S.dirty&&!b)$('chip').innerHTML+='<div class=\"y\" style=\"margin-top:8px\">Прошлая прошивка оборвалась. Поставь её ещё раз.</div>';\n"
   "$('ws').innerHTML=w.on?'<b class=\"g\">Подключена к '+esc(w.ssid)+'</b>, '+w.rssi+' дБм<br>Адрес в этой сети: <b>http://'+w.ip+'</b> или <b>http://dso.local</b>':'<span class=\"y\">ESP не в домашней сети</span>';\n"
   "let h=w.nets.map((n,i)=>'<div class=\"t\"><span>'+esc(n)+'</span><button onclick=\"wdel('+i+')\">×</button></div>').join('');if(h!=wt)$('wl').innerHTML=wt=h;\n"
   "$('wa').innerHTML=w.add==1?'Подключаюсь. Страница может на несколько секунд пропасть.':w.add==3?'<b class=\"r\">Не подключилась. Проверь пароль и что сеть 2,4 ГГц.</b>':w.add==2?'<b class=\"g\">Сеть сохранена</b>':'';\n"
   "let g=S.gesp;$('ge').innerHTML='Стоит '+S.esp.ver+', сборка '+esc(S.esp.date)+(g.md5?'<br>На GitHub '+esc(g.ver)+', '+esc(g.date)+'<br>'+(g.md5==S.esp.md5?'<b class=\"g\">Стоит последняя сборка</b>':'<b class=\"y\">Есть новая сборка</b>'):'')+(S.part?'':'<br><b class=\"y\">Разметка памяти старая, места под новые функции мало. Прошей один раз по USB из папки, где рядом лежит partitions.csv.</b>');\n"
-  "['con','dl','fl','ve','cd','er','ep','ul','ck','ot'].forEach(i=>$(i).disabled=!!b);document.querySelectorAll('[data-j]').forEach(x=>x.disabled=!!b);if(!w.on)$('dl').disabled=$('ck').disabled=$('ot').disabled=true;\n"
-  "if(!S.store)$('bk').innerHTML='<b class=\"r\">В ESP нет места под файлы. Прошей её по USB из папки, где лежит partitions.csv.</b>'}\n"
+  "['con','dl','fl','ve','cd','er','e1','e2','ep','ul','ck','ot'].forEach(i=>$(i).disabled=!!b);document.querySelectorAll('[data-j]').forEach(x=>x.disabled=!!b);if(!w.on)$('dl').disabled=$('ck').disabled=$('ot').disabled=true;\n"
+  "if(!S.store)$('gd').innerHTML=gt='<b class=\"r\">В ESP нет места под файлы. Прошей её по USB из папки, где лежит partitions.csv.</b>'}\n"
   "async function poll(){if(lock)return;lock=1;try{let a=new AbortController(),t=setTimeout(()=>a.abort(),4000);S=await(await fetch('/s',{signal:a.signal})).json();clearTimeout(t);if(build&&build!=S.esp.md5){location.reload();return}build=S.esp.md5;fail=0;$('net').style.display='none';draw();if(!S.busy&&tab=='b'){if(live)await dump();if(V.length)await watch()}if(scan&&tab=='c')await nets(0)}catch(e){if(++fail>2){$('net').style.display='block';$('net').textContent='Нет связи с ESP. Проверь, что ты в сети DSO-ESP или в домашней сети вместе с ней.'}}lock=0}\n"
   "setInterval(poll,700);poll();\n"
   "</script></body></html>\n";
@@ -943,19 +927,6 @@ static esp_err_t raw_(httpd_req_t *r, const char *nm)
   httpd_resp_set_hdr(r, "Cache-Control", "no-store");
   return httpd_resp_set_hdr(r, "Content-Disposition", d);
 }
-static esp_err_t h_slot(httpd_req_t *r)
-{
-  static uint8_t b[1024];
-  int s = num(r, "s", S_BACK);
-  if (s < 0 || s >= S_N || !slots[s].len || busy) return text(r, "Файла нет или ESP занята");
-  raw_(r, s == S_BACK ? "dso138_kopiya.bin" : "dso138_fail.bin");
-  uint32_t len = slots[s].len;
-  for (uint32_t o = 0; o < len; o += sizeof b) {
-    uint32_t n = len - o < sizeof b ? len - o : sizeof b;
-    if (!sget(s, o, b, n) || httpd_resp_send_chunk(r, (char *)b, n)) return ESP_FAIL;
-  }
-  return httpd_resp_send_chunk(r, NULL, 0);
-}
 /* память чипа, процессор DSO при этом не останавливается. f=1 отдать файлом */
 static esp_err_t h_mem(httpd_req_t *r)
 {
@@ -996,9 +967,9 @@ static void web_start(void)
   if (httpd_start(&s, &h)) return;
   static const struct { const char *p; httpd_method_t m; esp_err_t (*h)(httpd_req_t *); } u[] = {
     { "/", HTTP_GET, h_root }, { "/s", HTTP_GET, h_stat }, { "/scan", HTTP_GET, h_scan }, { "/wifi", HTTP_POST, h_wifi },
-    { "/do", HTTP_POST, h_do }, { "/up", HTTP_POST, h_up }, { "/slot", HTTP_GET, h_slot }, { "/mem", HTTP_GET, h_mem },
+    { "/do", HTTP_POST, h_do }, { "/up", HTTP_POST, h_up }, { "/mem", HTTP_GET, h_mem },
   };
-  for (int i = 0; i < 8; i++) { httpd_uri_t x; memset(&x, 0, sizeof x); x.uri = u[i].p; x.method = u[i].m; x.handler = u[i].h; httpd_register_uri_handler(s, &x); }
+  for (int i = 0; i < 7; i++) { httpd_uri_t x; memset(&x, 0, sizeof x); x.uri = u[i].p; x.method = u[i].m; x.handler = u[i].h; httpd_register_uri_handler(s, &x); }
 }
 
 void setup()
