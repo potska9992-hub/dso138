@@ -6,3 +6,5 @@ emu/__pycache__/
 out/*
 !out/.gitkeep
 stock.bin
+esp_karta/build/
+esp_karta/sdkconfig

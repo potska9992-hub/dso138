@@ -1,0 +1,79 @@
+<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Тест карты</title><style>
+*{box-sizing:border-box}body{margin:0;background:#10151b;color:#e8edf2;font:16px/1.4 system-ui,sans-serif;padding:12px;max-width:640px;margin:auto}
+h1{font-size:21px;margin:4px 0 12px}h2{font-size:17px;margin:0 0 8px}.b{background:#1a222b;border-radius:12px;padding:14px;margin-bottom:12px}
+.s{display:flex;gap:8px;margin:5px 0;color:#b9c4ce}.s b{width:20px;flex:none;text-align:center}.g{color:#4cd07d}.r{color:#ff6b6b}.y{color:#ffc24d}.m{color:#93a1ae;font-size:14px}
+button{font:inherit;font-weight:600;border:0;border-radius:10px;padding:13px;width:100%;background:#2f7df6;color:#fff;margin-top:8px}
+button.q{background:#2b3641}button.x{background:#c93c3c}button:disabled{opacity:.4}
+select{font:inherit;background:#10151b;color:inherit;border:1px solid #3a4753;border-radius:8px;padding:9px;width:100%}
+label{display:block;margin:9px 0 4px;color:#b9c4ce}.c{display:flex;gap:9px;align-items:center}.c input{width:22px;height:22px}
+.k{display:grid;grid-template-columns:1fr 1fr;gap:8px}.k div{background:#10151b;border-radius:9px;padding:9px}.k span{display:block;color:#93a1ae;font-size:13px}.k b{font-size:19px}
+.p{height:14px;background:#10151b;border-radius:7px;overflow:hidden;margin:8px 0}.p i{display:block;height:100%;background:#2f7df6}
+canvas{width:100%;height:110px;display:block;background:#10151b;border-radius:8px;margin:4px 0 10px}
+table{width:100%;border-collapse:collapse;font-size:14px}td,th{padding:6px 4px;border-bottom:1px solid #2b3641;text-align:right}td:first-child{text-align:left;color:#b9c4ce}
+#net{display:none;background:#5a4210;border-radius:10px;padding:11px;margin-bottom:12px}</style></head><body>
+<h1>Тест карты для DSO138</h1><div id="net"></div>
+<div class="b"><h2>Карта</h2><div id="ci"></div><div id="st"></div><button class="q" id="bc">Проверить карту снова</button></div>
+<div class="b" id="set"><h2>Тест</h2>
+<label>Что проверяем</label><select id="slot"><option value="0">Поток 0,86 МБ/с, Wi-Fi включён</option><option value="1">Поток 0,86 МБ/с, без Wi-Fi</option><option value="2">Предел скорости карты</option></select>
+<label>Время записи</label><select id="dur"><option value="60">1 минута (51 МБ)</option><option value="180">3 минуты (154 МБ)</option><option value="600">10 минут (514 МБ)</option></select>
+<label>Частота связи с картой</label><select id="mhz"><option>20</option><option>10</option><option>4</option></select>
+<label class="c"><input type="checkbox" id="ver" checked>Потом прочитать и сверить всё записанное</label>
+<div class="m" id="hint"></div><button id="go">Старт</button></div>
+<div class="b" id="run" style="display:none"><h2 id="ph"></h2><div class="p"><i id="bar"></i></div><div id="tm" class="m"></div><button class="x" id="stop">Стоп</button></div>
+<div class="b" id="res" style="display:none"><h2 id="rt"></h2><div id="vd"></div><div class="k" id="kv"></div>
+<div class="m" style="margin-top:10px">Заполнение буфера, %</div><canvas id="c0"></canvas>
+<div class="m">Самая долгая запись блока, мс</div><canvas id="c1"></canvas>
+<div class="m">Скорость карты, КБ/с (нужно больше 857)</div><canvas id="c2"></canvas></div>
+<div class="b" id="cmp" style="display:none"><h2>Сравнение</h2><table id="tb"></table></div>
+<div class="b"><h2>Обновить прошивку</h2><div class="m">Файл karta_wifi.bin</div><input type="file" id="f" accept=".bin" style="margin:8px 0;max-width:100%"><button class="q" id="up">Загрузить</button><div id="us" class="m"></div></div>
+<script>
+const $=i=>document.getElementById(i),PH=['','Проверяю карту','Готовлю место под файл','Идёт запись','Читаю и сверяю','Убираю за собой'],
+NM=['С Wi-Fi','Без Wi-Fi','Предел скорости'],RST={4:'сбой программы',5:'сбой программы',6:'сбой программы',7:'сбой программы',9:'просадка питания'};
+let view=-1,S=null,fail=0,off=0,lastPh=0,uploading=0;
+const mb=b=>(b/1e6).toFixed(b<1e7?1:0),ts=s=>{s=Math.max(0,Math.round(s));return Math.floor(s/60)+':'+String(s%60).padStart(2,'0')},
+CH=8192,esc=t=>String(t).replace(/[<>&]/g,c=>'&#'+c.charCodeAt(0)+';');
+function hint(){let s=+$('slot').value;$('dur').disabled=s==2;$('hint').textContent=s==1?'Сеть пропадёт на время теста, ESP перезапустится. Быстро мигает светодиод: идёт запись, медленно: сверка. Кнопка BOOT прерывает. Потом сеть вернётся, подключись снова.':s==2?'20 секунд пишет так быстро, как может карта.':''}
+$('slot').onchange=hint;hint();
+async function post(u,b){let r=await fetch(u,{method:'POST',body:b||''});return r.text()}
+async function go(chk){let s=+$('slot').value,d=s==2?20:+$('dur').value;try{let t=await post('/go?slot='+s+'&dur='+d+'&mhz='+$('mhz').value+'&ver='+($('ver').checked?1:0)+(chk?'&check=1':''));
+if(t!='ok'){alert(t);return}if(!chk){view=s;if(s==1){off=Date.now()+(d+25)*1000}}}catch(e){alert('Нет связи с ESP')}poll()}
+$('go').onclick=()=>go(0);$('bc').onclick=()=>go(1);$('stop').onclick=()=>post('/stop').catch(()=>{});
+$('up').onclick=async()=>{let f=$('f').files[0];if(!f){$('us').textContent='Сначала выбери файл';return}if(uploading)return;uploading=1;$('us').textContent='Загружаю, не выключай';
+try{let t=await post('/ota',f);$('us').textContent=t=='ok'?'Готово, ESP перезапускается. Подключись к сети снова.':t}catch(e){$('us').textContent='Связь оборвалась, попробуй ещё раз'}uploading=0};
+function verdict(r,i){let o=[],bad=0;
+if(r.st==5){return'<p class="r"><b>Тест прервался: '+(RST[r.rst]||'ESP перезапустилась')+'.</b> '+(r.rst==9?'Поставь 10 мкФ между контактами 4 и 3.':'')+'</p>'}
+if(r.st==1)return r.lost||r.werr?'<p class="r"><b>Уже есть потери или ошибки</b></p>':'';
+if(r.st==4)return'<p class="r"><b>Тест не прошёл.</b> '+esc(r.err)+'</p>';
+if(r.st==3)o.push('<b class="y">Остановлен вручную.</b>');
+if(i<2){if(r.lost){bad=1;o.push('<b class="r">Поток терялся: '+mb(r.lost)+' МБ, разрывов '+r.nlost+'.</b>')}else if(r.st==2)o.push('<b class="g">Поток записан без потерь.</b> Запас буфера '+Math.round(100-100*r.fmax/r.buf)+' %.')}
+if(r.werr||r.wbad){bad=1;o.push('<b class="r">Ошибок записи: '+r.werr+', не записано блоков: '+r.wbad+'.</b>')}
+if(r.ver&&r.vdone){if(r.vbad||r.verr){bad=1;o.push('<b class="r">Сверка: плохих блоков '+r.vbad+', ошибок чтения '+r.verr+'.</b>')}else o.push('Сверено '+mb(r.vdone*CH)+' МБ, <b class="g">все данные совпали.</b>')}
+if(r.err&&bad)o.push(esc(r.err)+'. Попробуй частоту ниже: если пройдёт, дело в проводах или питании.');
+return'<p>'+o.join(' ')+'</p>'}
+function kv(r,i){let a=[['Записано',mb(r.done*CH)+' МБ'],['Скорость карты',r.avg+' КБ/с'],['Самая низкая',r.vmin+' КБ/с'],['Долгая запись',(r.pmax/10).toFixed(0)+' мс'],['Дольше 100 мс',r.p100+' раз'],['Дольше 200 мс',r.p200+' раз']];
+if(i<2)a.push(['Буфер сейчас',Math.round(r.fnow/1024)+' КБ'],['Буфер максимум',Math.round(r.fmax/1024)+' из '+Math.round(r.buf/1024)+' КБ'],['Потеряно',mb(r.lost)+' МБ'],['Ошибок записи',r.werr]);
+if(r.vdone)a.push(['Скорость чтения',r.rspd+' КБ/с'],['Плохих блоков',r.vbad]);
+return a.map(x=>'<div><span>'+x[0]+'</span><b>'+x[1]+'</b></div>').join('')}
+function plot(id,d,c,line,min){let v=$(id),w=v.clientWidth*2,h=220,g=v.getContext('2d');v.width=w;v.height=h;let m=Math.max(min,line||0,...d)*1.08;
+g.strokeStyle='#2b3641';g.beginPath();g.moveTo(0,h/2);g.lineTo(w,h/2);g.stroke();if(line){g.strokeStyle='#ff6b6b';g.setLineDash([10,8]);g.beginPath();g.moveTo(0,h-h*line/m);g.lineTo(w,h-h*line/m);g.stroke();g.setLineDash([])}
+let n=Math.max(d.length,20),bw=w/n;g.fillStyle=c;d.forEach((y,i)=>{let q=h*y/m;g.fillRect(i*bw,h-q,Math.max(1,bw-1),q)});
+g.fillStyle='#93a1ae';g.font='22px sans-serif';g.fillText(Math.round(m),6,24)}
+async function hist(){if(view<0||!S||!S.r[view].st)return;try{let d=await(await fetch('/h?r='+view)).json();plot('c0',d[0].map(x=>x/10),'#2f7df6',0,100);plot('c1',d[1],'#ffc24d',0,50);plot('c2',d[2],'#4cd07d',view<2?857:0,1000)}catch(e){}}
+function draw(){let c=S.card;$('ci').innerHTML=c.ok?'<b class="g">'+esc(c.name||'Карта')+'</b>, '+(c.mb/1000).toFixed(2)+' ГБ, '+c.fs+', кластер '+c.clk+' КБ<br>Свободно '+c.free+' МБ, хватит на '+ts(c.free/.857143)+' записи (мин:с)':S.busy&&S.ph==1?'Проверяю':'<b class="r">Карта не готова</b>';
+$('st').innerHTML=c.s.map(x=>x[0]?'<div class="s"><b class="'+['','g','r','y'][x[0]]+'">'+['','✓','✕','!'][x[0]]+'</b><span>'+esc(x[1])+'</span></div>':'').join('');
+let bz=S.busy;$('bc').disabled=bz;$('set').style.display=bz?'none':'';let run=bz&&S.ph>1;$('run').style.display=run?'':'none';
+if(view<0){for(let i=0;i<3;i++)if(S.r[i].st)view=i}if(run)view=S.cur;
+if(run){let r=S.r[S.cur],p=0,t='';if(S.ph==3){p=S.cur==2?r.ms/r.dur/10:100*r.done/r.total;t='Прошло '+ts(r.ms/1000)+', осталось '+ts(r.dur-r.ms/1000)+'. Записано '+mb(r.done*CH)+(S.cur==2?'':' из '+mb(r.total*CH))+' МБ. Сейчас '+r.now+' КБ/с'}
+if(S.ph==4){p=100*r.vdone/r.done;t='Сверено '+mb(r.vdone*CH)+' из '+mb(r.done*CH)+' МБ, '+r.rspd+' КБ/с, плохих блоков '+r.vbad}if(S.ph==2)t='Для большого файла это может занять до минуты';
+$('ph').textContent=PH[S.ph];$('bar').style.width=Math.min(100,p)+'%';$('tm').textContent=t}
+let r=view>=0?S.r[view]:0,sh=r&&r.st;$('res').style.display=sh?'':'none';
+if(sh){$('rt').textContent=NM[view]+', '+r.khz/1000+' МГц, '+(r.st==1?'идёт':ts(r.ms/1000));$('vd').innerHTML=verdict(r,view);$('kv').innerHTML=kv(r,view)}
+let a=S.r.map((r,i)=>[r,i]).filter(x=>x[0].st>1);$('cmp').style.display=a.length>1?'':'none';
+if(a.length>1){let R=(n,f)=>'<tr><td>'+n+'</td>'+a.map(x=>'<td>'+f(x[0],x[1])+'</td>').join('')+'</tr>';
+$('tb').innerHTML='<tr><td></td>'+a.map(x=>'<th>'+NM[x[1]]+'</th>').join('')+'</tr>'+R('Время',r=>ts(r.ms/1000))+R('Частота, МГц',r=>r.khz/1000)+R('Скорость, КБ/с',r=>r.avg)+R('Самая низкая',r=>r.vmin)+R('Долгая запись, мс',r=>(r.pmax/10).toFixed(0))+R('Дольше 100 мс',r=>r.p100)+R('Буфер, КБ',(r,i)=>i==2?'':Math.round(r.fmax/1024)+' из '+Math.round(r.buf/1024))+R('Потеряно, МБ',(r,i)=>i==2?'':mb(r.lost))+R('Ошибок',r=>r.werr+r.verr)+R('Плохих блоков',r=>r.ver?r.vbad+r.wbad:'не сверяли')}}
+let tick=0,lock=0;
+async function poll(){if(lock||uploading)return;lock=1;try{let ac=new AbortController(),t=setTimeout(()=>ac.abort(),4000);S=await(await fetch('/s',{signal:ac.signal})).json();clearTimeout(t);fail=0;off=0;$('net').style.display='none';draw();
+if(tick++%2==0||lastPh!=S.ph){if(S.busy||lastPh!=S.ph||tick<3||!plot.done){await hist();plot.done=1}}lastPh=S.ph}catch(e){if(++fail>1||off){$('net').style.display='block';$('net').textContent=off?'Идёт тест без Wi-Fi. '+(off>Date.now()?'Запись закончится примерно через '+ts((off-Date.now())/1000)+', потом сверка. ':'Запись должна была закончиться, возможно, идёт сверка. ')+'Когда сеть DSO-KARTA появится, подключись к ней снова.':'Нет связи с ESP. Проверь, что телефон в сети DSO-KARTA.'}}lock=0}
+setInterval(poll,1000);poll();
+</script></body></html>
