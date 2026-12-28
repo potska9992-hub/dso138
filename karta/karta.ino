@@ -4,7 +4,8 @@
   После прошивки: сеть DSO-KARTA, пароль 12345678, страница http://192.168.4.1
 
   Контакты карты: 1-D26  2-D13  3-GND  4-3V3  5-D14  6-GND  7-D27
-  Карта не форматируется. Пишется один файл DSOTEST.BIN, после теста он удаляется.
+  Тест пишет один файл DSOTEST.BIN и потом удаляет его. Остальные файлы не трогает.
+  Форматирование стирает всю карту, только по кнопке и после подтверждения.
 */
 #include <Arduino.h>
 #include <stdio.h>
@@ -12,6 +13,8 @@
 #include <stdlib.h>
 #include "ff.h"
 #include "esp_vfs_fat.h"
+#include "diskio_impl.h"
+#include "diskio_sdmmc.h"
 #include "sdmmc_cmd.h"
 #include "driver/sdspi_host.h"
 #include "driver/spi_common.h"
@@ -39,9 +42,9 @@
 #define RATE     857143u      /* поток от DSO138, байт/с */
 #define CH       8192u        /* кусок буфера */
 #define NH       300          /* точек на графике */
-#define MAGIC    0x4B415232u
+#define MAGIC    0x4B415233u
 
-enum { PH_IDLE, PH_PROBE, PH_PREP, PH_WRITE, PH_VERIFY, PH_CLEAN };
+enum { PH_IDLE, PH_PROBE, PH_PREP, PH_WRITE, PH_VERIFY, PH_CLEAN, PH_FORMAT };
 enum { RS_NONE, RS_RUN, RS_DONE, RS_STOP, RS_FAIL, RS_RESET };
 enum { SL_WIFI, SL_NOWIFI, SL_MAX, SL_N };
 
@@ -58,10 +61,12 @@ typedef struct {                /* итог одного теста */
     uint32_t vdone, vbad, verr, rspd;
     uint32_t nh;
     char     err[160];
+    char     name[8];           /* какая карта была */
+    uint32_t mb;
     uint16_t hf[NH], hp[NH], hs[NH];  /* буфер %*10, пауза мс, скорость КБ/с */
 } res_t;
 
-typedef struct { uint8_t slot, wifi, verify; uint32_t khz, dur; } req_t;
+typedef struct { uint8_t slot, wifi, verify, fmt; uint32_t khz, dur; } req_t;
 
 typedef struct {
     uint32_t magic;
@@ -218,7 +223,7 @@ static esp_err_t mnt(uint32_t khz)
     sdspi_device_config_t d = SDSPI_DEVICE_CONFIG_DEFAULT();
     d.host_id = SPI2_HOST; d.gpio_cs = G(PIN_CS);
     esp_vfs_fat_mount_config_t m;
-    memset(&m, 0, sizeof m);              /* карту никогда не форматируем */
+    memset(&m, 0, sizeof m);              /* сама карта никогда не форматируется */
     m.max_files = 2;
     gpio_pullup_en(G(PIN_MISO)); gpio_pullup_en(G(PIN_CS)); gpio_pullup_en(G(PIN_MOSI));
     e = esp_vfs_fat_sdspi_mount("/sd", &h, &d, &m, &card);
@@ -261,6 +266,71 @@ bool card_check(uint32_t khz)
     }
     phase = old;
     return ok;
+}
+
+/* ---------- форматирование в FAT32, данные выровнены по 4 МБ ---------- */
+static uint8_t fmt_st;             /* 0 не было, 1 готово, 2 ошибка */
+static char fmt_msg[160];
+static bool fmt_do(uint32_t khz)
+{
+    static sdmmc_card_t fc;
+    sdspi_dev_handle_t dev;
+    BYTE drv = 0xFF;
+    bool good = false;
+    spi_bus_config_t b;
+    memset(&b, 0, sizeof b);
+    b.mosi_io_num = PIN_MOSI; b.miso_io_num = PIN_MISO; b.sclk_io_num = PIN_CLK;
+    b.quadwp_io_num = -1; b.quadhd_io_num = -1; b.max_transfer_sz = 4096;
+    if (spi_bus_initialize(SPI2_HOST, &b, SPI_DMA_CH_AUTO)) { snprintf(fmt_msg, sizeof fmt_msg, "Не запустилась связь с картой"); return false; }
+    sdspi_device_config_t d = SDSPI_DEVICE_CONFIG_DEFAULT();
+    d.host_id = SPI2_HOST; d.gpio_cs = G(PIN_CS);
+    sdmmc_host_t h = SDSPI_HOST_DEFAULT();
+    h.max_freq_khz = khz;
+    sdspi_host_init();
+    esp_err_t e = sdspi_host_init_device(&d, &dev);
+    if (!e) {
+        h.slot = dev;
+        gpio_pullup_en(G(PIN_MISO)); gpio_pullup_en(G(PIN_CS)); gpio_pullup_en(G(PIN_MOSI));
+        e = sdmmc_card_init(&h, &fc);
+        if (!e) e = ff_diskio_get_drive(&drv);
+        const UINT wn = 16384;
+        void *w = e ? NULL : heap_caps_malloc(wn, MALLOC_CAP_DMA);
+        if (e) snprintf(fmt_msg, sizeof fmt_msg, "Карта не отвечает (%s), ничего не стёрто", esp_err_to_name(e));
+        else if (!w) snprintf(fmt_msg, sizeof fmt_msg, "Не хватило памяти, ничего не стёрто");
+        else {
+            ff_diskio_register_sdmmc(drv, &fc);
+            char path[4] = { (char)('0' + drv), ':', 0, 0 };
+            uint32_t mb = (uint64_t)fc.csd.capacity * fc.csd.sector_size / 1000000;
+            uint32_t au = mb > 3000 ? 32768 : mb > 1500 ? 16384 : mb > 700 ? 8192 : mb > 300 ? 4096 : 512;
+#if FF_DEFINED == 86604                 /* старая библиотека (Arduino ESP32 2.x) */
+            FRESULT x = f_mkfs(path, FM_FAT32, au, w, wn);
+#else
+            MKFS_PARM m;
+            memset(&m, 0, sizeof m);
+            m.fmt = FM_FAT32; m.n_fat = 2; m.align = 8192; m.au_size = au;
+            FRESULT x = f_mkfs(path, &m, w, wn);
+#endif
+            good = x == FR_OK;
+            if (good) snprintf(fmt_msg, sizeof fmt_msg, "Карта отформатирована: FAT32, кластер %u КБ", (unsigned)(au / 1024));
+            else snprintf(fmt_msg, sizeof fmt_msg, "Форматирование не удалось (код %d). Попробуй ещё раз или частоту ниже", x);
+            ff_diskio_unregister(drv);
+        }
+        if (w) free(w);
+        sdspi_host_remove_device(dev);
+    } else snprintf(fmt_msg, sizeof fmt_msg, "Не запустилась связь с картой (%s)", esp_err_to_name(e));
+    sdspi_host_deinit();
+    spi_bus_free(SPI2_HOST);
+    return good;
+}
+static void run_format(uint32_t khz)
+{
+    fmt_st = 0;
+    umnt();
+    phase = PH_FORMAT;
+    bool good = fmt_do(khz);
+    fmt_st = good ? 1 : 2;
+    card_check(khz);
+    phase = PH_IDLE;
 }
 
 /* ---------- буфер ---------- */
@@ -413,6 +483,7 @@ static bool body(const req_t *rq)
     stop_req = false; bb = bt = tb = tt = 0; bp = 0; binfill = 0;
 
     if (!card_check(rq->khz)) FAIL("Карта не готова, смотри шаги проверки");
+    memcpy(R->name, C.name, 8); R->mb = C.mb;
     phase = PH_PREP;
     f_unlink(FN);                                          /* остаток прошлого теста */
     FATFS *fs; DWORD fr;
@@ -522,6 +593,7 @@ static const char index_html[] =
   "<!DOCTYPE html><html lang=\"ru\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n"
   "<title>Тест карты</title><style>\n"
   "*{box-sizing:border-box}body{margin:0;background:#10151b;color:#e8edf2;font:16px/1.4 system-ui,sans-serif;padding:12px;max-width:640px;margin:auto}\n"
+  "\n"
   "h1{font-size:21px;margin:4px 0 12px}h2{font-size:17px;margin:0 0 8px}.b{background:#1a222b;border-radius:12px;padding:14px;margin-bottom:12px}\n"
   ".s{display:flex;gap:8px;margin:5px 0;color:#b9c4ce}.s b{width:20px;flex:none;text-align:center}.g{color:#4cd07d}.r{color:#ff6b6b}.y{color:#ffc24d}.m{color:#93a1ae;font-size:14px}\n"
   "button{font:inherit;font-weight:600;border:0;border-radius:10px;padding:13px;width:100%;background:#2f7df6;color:#fff;margin-top:8px}\n"
@@ -532,9 +604,10 @@ static const char index_html[] =
   ".p{height:14px;background:#10151b;border-radius:7px;overflow:hidden;margin:8px 0}.p i{display:block;height:100%;background:#2f7df6}\n"
   "canvas{width:100%;height:110px;display:block;background:#10151b;border-radius:8px;margin:4px 0 10px}\n"
   "table{width:100%;border-collapse:collapse;font-size:14px}td,th{padding:6px 4px;border-bottom:1px solid #2b3641;text-align:right}td:first-child{text-align:left;color:#b9c4ce}\n"
-  "#net{display:none;background:#5a4210;border-radius:10px;padding:11px;margin-bottom:12px}</style></head><body>\n"
+  "#empty{color:#93a1ae}.cp{display:flex;justify-content:space-between}#net{display:none;background:#5a4210;border-radius:10px;padding:11px;margin-bottom:12px}@media(min-width:900px){body{max-width:1240px;padding:22px}#w{display:grid;grid-template-columns:400px 1fr;gap:16px;align-items:start}h1{font-size:25px}.k{grid-template-columns:repeat(4,1fr)}canvas{height:150px}#empty{display:block}table{font-size:16px}button{cursor:pointer}button:hover{filter:brightness(1.12)}}</style></head><body>\n"
   "<h1>Тест карты для DSO138</h1><div id=\"net\"></div>\n"
-  "<div class=\"b\"><h2>Карта</h2><div id=\"ci\"></div><div id=\"st\"></div><button class=\"q\" id=\"bc\">Проверить карту снова</button></div>\n"
+  "<div id=\"w\"><div>\n"
+  "<div class=\"b\"><h2>Карта</h2><div id=\"ci\"></div><div id=\"st\"></div><button class=\"q\" id=\"bc\">Проверить карту снова</button><button class=\"q\" id=\"fm\">Форматировать карту</button><div id=\"fr\" style=\"margin-top:8px\"></div></div>\n"
   "<div class=\"b\" id=\"set\"><h2>Тест</h2>\n"
   "<label>Что проверяем</label><select id=\"slot\"><option value=\"0\">Поток 0,86 МБ/с, Wi-Fi включён</option><option value=\"1\">Поток 0,86 МБ/с, без Wi-Fi</option><option value=\"2\">Предел скорости карты</option></select>\n"
   "<label>Время записи</label><select id=\"dur\"><option value=\"60\">1 минута (51 МБ)</option><option value=\"180\">3 минуты (154 МБ)</option><option value=\"600\">10 минут (514 МБ)</option></select>\n"
@@ -542,13 +615,17 @@ static const char index_html[] =
   "<label class=\"c\"><input type=\"checkbox\" id=\"ver\" checked>Потом прочитать и сверить всё записанное</label>\n"
   "<div class=\"m\" id=\"hint\"></div><button id=\"go\">Старт</button></div>\n"
   "<div class=\"b\" id=\"run\" style=\"display:none\"><h2 id=\"ph\"></h2><div class=\"p\"><i id=\"bar\"></i></div><div id=\"tm\" class=\"m\"></div><button class=\"x\" id=\"stop\">Стоп</button></div>\n"
+  "</div><div>\n"
+  "<div class=\"b\" id=\"empty\" style=\"display:none\">Здесь появятся результаты теста и графики</div>\n"
   "<div class=\"b\" id=\"res\" style=\"display:none\"><h2 id=\"rt\"></h2><div id=\"vd\"></div><div class=\"k\" id=\"kv\"></div>\n"
-  "<div class=\"m\" style=\"margin-top:10px\">Заполнение буфера, %</div><canvas id=\"c0\"></canvas>\n"
-  "<div class=\"m\">Самая долгая запись блока, мс</div><canvas id=\"c1\"></canvas>\n"
-  "<div class=\"m\">Скорость карты, КБ/с (нужно больше 857)</div><canvas id=\"c2\"></canvas></div>\n"
+  "<div class=\"m cp\" style=\"margin-top:12px\"><span>Заполнение буфера, %</span><span id=\"m0\"></span></div><canvas id=\"c0\"></canvas>\n"
+  "<div class=\"m cp\"><span>Самая долгая запись блока, мс</span><span id=\"m1\"></span></div><canvas id=\"c1\"></canvas>\n"
+  "<div class=\"m cp\"><span>Скорость карты, КБ/с (нужно больше 857)</span><span id=\"m2\"></span></div><canvas id=\"c2\"></canvas></div>\n"
   "<div class=\"b\" id=\"cmp\" style=\"display:none\"><h2>Сравнение</h2><table id=\"tb\"></table></div>\n"
+  "<div class=\"b\" id=\"rep\" style=\"display:none\"><h2>Отчёт</h2><div class=\"m\">Все результаты и графики одним текстовым файлом</div><button class=\"q\" id=\"dl\">Скачать отчёт</button></div>\n"
+  "</div></div>\n"
   "<script>\n"
-  "const $=i=>document.getElementById(i),PH=['','Проверяю карту','Готовлю место под файл','Идёт запись','Читаю и сверяю','Убираю за собой'],\n"
+  "const $=i=>document.getElementById(i),PH=['','Проверяю карту','Готовлю место под файл','Идёт запись','Читаю и сверяю','Убираю за собой','Форматирую карту'],\n"
   "NM=['С Wi-Fi','Без Wi-Fi','Предел скорости'],RST={4:'сбой программы',5:'сбой программы',6:'сбой программы',7:'сбой программы',9:'просадка питания'};\n"
   "let view=-1,S=null,fail=0,off=0,lastPh=0;\n"
   "const mb=b=>(b/1e6).toFixed(b<1e7?1:0),ts=s=>{s=Math.max(0,Math.round(s));return Math.floor(s/60)+':'+String(s%60).padStart(2,'0')},\n"
@@ -558,7 +635,8 @@ static const char index_html[] =
   "async function post(u,b){let r=await fetch(u,{method:'POST',body:b||''});return r.text()}\n"
   "async function go(chk){let s=+$('slot').value,d=s==2?20:+$('dur').value;try{let t=await post('/go?slot='+s+'&dur='+d+'&mhz='+$('mhz').value+'&ver='+($('ver').checked?1:0)+(chk?'&check=1':''));\n"
   "if(t!='ok'){alert(t);return}if(!chk){view=s;if(s==1){off=Date.now()+(d+25)*1000}}}catch(e){alert('Нет связи с ESP')}poll()}\n"
-  "$('go').onclick=()=>go(0);$('bc').onclick=()=>go(1);$('stop').onclick=()=>post('/stop').catch(()=>{});\n"
+  "$('go').onclick=()=>go(0);$('bc').onclick=()=>go(1);$('fm').onclick=async()=>{let c=S&&S.card,n=c&&c.ok?(c.name||'')+' '+(c.mb/1000).toFixed(1)+' ГБ, занято '+Math.max(0,Math.round(c.mb-c.free))+' МБ':'которая сейчас вставлена';if(!confirm('Стереть карту: '+n+'?\\n\\nВсе файлы на ней пропадут, вернуть их будет нельзя.'))return;try{let t=await post('/go?fmt=1&mhz='+$('mhz').value);if(t!='ok')alert(t)}catch(e){alert('Нет связи с ESP')}poll()};\n"
+  "$('dl').onclick=report;$('stop').onclick=()=>post('/stop').catch(()=>{});\n"
   "function verdict(r,i){let o=[],bad=0;\n"
   "if(r.st==5){return'<p class=\"r\"><b>Тест прервался: '+(RST[r.rst]||'ESP перезапустилась')+'.</b> '+(r.rst==9?'Поставь 10 мкФ между контактами 4 и 3.':'')+'</p>'}\n"
   "if(r.st==1)return r.lost||r.werr?'<p class=\"r\"><b>Уже есть потери или ошибки</b></p>':'';\n"
@@ -573,24 +651,38 @@ static const char index_html[] =
   "if(i<2)a.push(['Буфер сейчас',Math.round(r.fnow/1024)+' КБ'],['Буфер максимум',Math.round(r.fmax/1024)+' из '+Math.round(r.buf/1024)+' КБ'],['Потеряно',Math.ceil(r.lost/1e3)+' КБ'],['Ошибок записи',r.werr]);\n"
   "if(r.vdone)a.push(['Скорость чтения',r.rspd+' КБ/с'],['Плохих блоков',r.vbad]);\n"
   "return a.map(x=>'<div><span>'+x[0]+'</span><b>'+x[1]+'</b></div>').join('')}\n"
-  "function plot(id,d,c,line,min){let v=$(id),w=v.clientWidth*2,h=220,g=v.getContext('2d');v.width=w;v.height=h;let m=Math.max(min,line||0,...d)*1.08;\n"
+  "function plot(id,d,c,line,min){let v=$(id),w=v.clientWidth*2,h=v.clientHeight*2,g=v.getContext('2d');v.width=w;v.height=h;let m=Math.max(min,line||0,...d)*1.08;\n"
   "g.strokeStyle='#2b3641';g.beginPath();g.moveTo(0,h/2);g.lineTo(w,h/2);g.stroke();\n"
   "let n=Math.max(d.length,20),bw=w/n;g.fillStyle=c;d.forEach((y,i)=>{let q=h*y/m;g.fillRect(i*bw,h-q,Math.max(1,bw-1),q)});\n"
   "if(line){g.strokeStyle='#ff6b6b';g.setLineDash([10,8]);g.beginPath();g.moveTo(0,h-h*line/m);g.lineTo(w,h-h*line/m);g.stroke();g.setLineDash([])}\n"
-  "g.fillStyle='#e8edf2';g.font='22px sans-serif';g.fillText(Math.round(m),6,24)}\n"
+  "$('m'+id[1]).textContent=d.length?'максимум '+Math.round(Math.max(...d)):''}\n"
   "async function hist(){if(view<0||!S||!S.r[view].st)return;try{let d=await(await fetch('/h?r='+view)).json();plot('c0',d[0].map(x=>x/10),'#2f7df6',0,100);plot('c1',d[1],'#ffc24d',0,50);plot('c2',d[2],'#4cd07d',view<2?857:0,1000)}catch(e){}}\n"
   "function draw(){let c=S.card;$('ci').innerHTML=c.ok?'<b class=\"g\">'+esc(c.name||'Карта')+'</b>, '+(c.mb/1000).toFixed(2)+' ГБ, '+c.fs+', кластер '+c.clk+' КБ<br>Свободно '+c.free+' МБ, хватит на '+ts(c.free/.857143)+' записи (мин:с)':S.busy&&S.ph==1?'Проверяю':'<b class=\"r\">Карта не готова</b>';\n"
   "$('st').innerHTML=c.s.map(x=>x[0]?'<div class=\"s\"><b class=\"'+['','g','r','y'][x[0]]+'\">'+['','✓','✕','!'][x[0]]+'</b><span>'+esc(x[1])+'</span></div>':'').join('');\n"
-  "let bz=S.busy;$('bc').disabled=bz;$('set').style.display=bz?'none':'';let run=bz&&S.ph>1;$('run').style.display=run?'':'none';\n"
-  "if(view<0){for(let i=0;i<3;i++)if(S.r[i].st)view=i;if(S.r[S.cur].st)view=S.cur}if(run)view=S.cur;\n"
-  "if(run){let r=S.r[S.cur],p=0,t='';if(S.ph==3){p=S.cur==2?r.ms/r.dur/10:100*r.done/r.total;t='Прошло '+ts(r.ms/1000)+', осталось '+ts(r.dur-r.ms/1000)+'. Записано '+mb(r.done*CH)+(S.cur==2?'':' из '+mb(r.total*CH))+' МБ. Сейчас '+r.now+' КБ/с'}\n"
+  "let bz=S.busy;$('bc').disabled=bz;$('fm').disabled=bz;$('fr').innerHTML=S.fmt?'<span class=\"'+(S.fmt==1?'g':'r')+'\">'+esc(S.fmsg)+'</span>':'';$('set').style.display=bz?'none':'';let run=bz&&S.ph>1;$('stop').style.display=S.ph==6?'none':'';$('run').style.display=run?'':'none';\n"
+  "if(view<0){for(let i=0;i<3;i++)if(S.r[i].st)view=i;if(S.r[S.cur].st)view=S.cur}if(run&&S.ph!=6)view=S.cur;\n"
+  "if(run){let r=S.r[S.cur],p=0,t='';if(S.ph==6)t='Обычно меньше минуты. Не выключай питание.';if(S.ph==3){p=S.cur==2?r.ms/r.dur/10:100*r.done/r.total;t='Прошло '+ts(r.ms/1000)+', осталось '+ts(r.dur-r.ms/1000)+'. Записано '+mb(r.done*CH)+(S.cur==2?'':' из '+mb(r.total*CH))+' МБ. Сейчас '+r.now+' КБ/с'}\n"
   "if(S.ph==4){p=100*r.vdone/r.done;t='Сверено '+mb(r.vdone*CH)+' из '+mb(r.done*CH)+' МБ, '+r.rspd+' КБ/с, плохих блоков '+r.vbad}if(S.ph==2)t='Для большого файла это может занять до минуты';\n"
   "$('ph').textContent=PH[S.ph];$('bar').style.width=Math.min(100,p)+'%';$('tm').textContent=t}\n"
-  "let r=view>=0?S.r[view]:0,sh=r&&r.st;$('res').style.display=sh?'':'none';\n"
-  "if(sh){$('rt').textContent=NM[view]+', '+r.khz/1000+' МГц, '+(r.st==1?'идёт':ts(r.ms/1000));$('vd').innerHTML=verdict(r,view);$('kv').innerHTML=kv(r,view)}\n"
+  "let r=view>=0?S.r[view]:0,sh=r&&r.st;$('res').style.display=sh?'':'none';$('empty').style.display=sh?'none':'';$('rep').style.display=S.r.some(r=>r.st>1)?'':'none';\n"
+  "if(sh){$('rt').textContent=(r.name?r.name+' '+(r.mb/1000).toFixed(0)+' ГБ, ':'')+NM[view]+', '+r.khz/1000+' МГц, '+(r.st==1?'идёт':ts(r.ms/1000));$('vd').innerHTML=verdict(r,view);$('kv').innerHTML=kv(r,view)}\n"
   "let a=S.r.map((r,i)=>[r,i]).filter(x=>x[0].st>1);$('cmp').style.display=a.length>1?'':'none';\n"
   "if(a.length>1){let R=(n,f)=>'<tr><td>'+n+'</td>'+a.map(x=>'<td>'+f(x[0],x[1])+'</td>').join('')+'</tr>';\n"
-  "$('tb').innerHTML='<tr><td></td>'+a.map(x=>'<th>'+NM[x[1]]+'</th>').join('')+'</tr>'+R('Время',r=>ts(r.ms/1000))+R('Частота, МГц',r=>r.khz/1000)+R('Скорость, КБ/с',r=>r.avg)+R('Самая низкая',r=>r.vmin)+R('Долгая запись, мс',r=>(r.pmax/10).toFixed(0))+R('Дольше 100 мс',r=>r.p100)+R('Буфер, КБ',(r,i)=>i==2?'':Math.round(r.fmax/1024)+' из '+Math.round(r.buf/1024))+R('Потеряно, КБ',(r,i)=>i==2?'':Math.ceil(r.lost/1e3))+R('Ошибок',r=>r.werr+r.verr)+R('Плохих блоков',r=>r.ver?r.vbad+r.wbad:'не сверяли')}}\n"
+  "$('tb').innerHTML='<tr><td></td>'+a.map(x=>'<th>'+NM[x[1]]+'</th>').join('')+'</tr>'+R('Карта',r=>esc(r.name)+' '+(r.mb/1000).toFixed(0)+' ГБ')+R('Время',r=>ts(r.ms/1000))+R('Частота, МГц',r=>r.khz/1000)+R('Скорость, КБ/с',r=>r.avg)+R('Самая низкая',r=>r.vmin)+R('Долгая запись, мс',r=>(r.pmax/10).toFixed(0))+R('Дольше 100 мс',r=>r.p100)+R('Буфер, КБ',(r,i)=>i==2?'':Math.round(r.fmax/1024)+' из '+Math.round(r.buf/1024))+R('Потеряно, КБ',(r,i)=>i==2?'':Math.ceil(r.lost/1e3))+R('Ошибок',r=>r.werr+r.verr)+R('Плохих блоков',r=>r.ver?r.vbad+r.wbad:'не сверяли')}}\n"
+  "async function report(){let L=['ОТЧЁТ: тест карты для DSO138, скетч 1.0',new Date().toLocaleString('ru-RU'),''],c=S.card;\n"
+  "L.push('ESP: '+S.idf+', свободно памяти '+S.heap+' байт, причина запуска '+S.rst,'');\n"
+  "L.push('КАРТА СЕЙЧАС: '+(c.ok?c.name+', производитель '+c.mid+', '+c.mb+' МБ, '+c.fs+', кластер '+c.clk+' КБ, свободно '+c.free+' МБ':'не готова'));\n"
+  "c.s.forEach(x=>{if(x[0])L.push('  '+['','ок','ОШИБКА','внимание'][x[0]]+': '+x[1])});if(S.fmt)L.push('  '+S.fmsg);\n"
+  "const ST=['','идёт','закончен','остановлен вручную','не прошёл','прерван перезапуском'];\n"
+  "try{for(let i=0;i<3;i++){let r=S.r[i];if(!r.st)continue;L.push('','=== '+NM[i]+' ===','Карта: '+r.name+' '+r.mb+' МБ','Состояние: '+ST[r.st]+(r.st==5?', причина '+r.rst:''),\n"
+  "'Итог: '+verdict(r,i).replace(/<[^>]+>/g,''),'Частота '+r.khz/1000+' МГц, задано '+r.dur+' с, прошло '+(r.ms/1000).toFixed(1)+' с',\n"
+  "'Записано '+r.done+' блоков из '+r.total+' по 8 КБ','Скорость КБ/с: средняя '+r.avg+', самая низкая '+r.vmin+', чтение '+r.rspd,\n"
+  "'Долгая запись '+(r.pmax/10).toFixed(1)+' мс; дольше 50 мс: '+r.p50+', 100 мс: '+r.p100+', 200 мс: '+r.p200,\n"
+  "'Буфер '+r.fmax+' из '+r.buf+' байт','Потеряно '+r.lost+' байт, разрывов '+r.nlost,'Ошибок записи '+r.werr+', не записано блоков '+r.wbad,\n"
+  "'Сверено блоков '+r.vdone+', плохих '+r.vbad+', ошибок чтения '+r.verr,'Сообщение: '+(r.err||'нет'));\n"
+  "let d=await(await fetch('/h?r='+i)).json();L.push('Шаг графика '+r.bin+' мс','Буфер, %: '+d[0].map(x=>x/10).join(' '),'Долгая запись, мс: '+d[1].join(' '),'Скорость, КБ/с: '+d[2].join(' '))}}catch(e){alert('Нет связи с ESP, отчёт не собран');return}\n"
+  "let a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\\ufeff'+L.join('\\r\\n')],{type:'text/plain;charset=utf-8'}));a.download='otchet_karta.txt';document.body.appendChild(a);a.click();a.remove()}\n"
+  "window.onresize=()=>hist();\n"
   "let tick=0,lock=0;\n"
   "async function poll(){if(lock)return;lock=1;try{let ac=new AbortController(),t=setTimeout(()=>ac.abort(),4000);S=await(await fetch('/s',{signal:ac.signal})).json();clearTimeout(t);fail=0;off=0;$('net').style.display='none';draw();\n"
   "if(tick++%2==0||lastPh!=S.ph){if(S.busy||lastPh!=S.ph||tick<3||!plot.done){await hist();plot.done=1}}lastPh=S.ph}catch(e){if(++fail>1||off){$('net').style.display='block';$('net').textContent=off?'Идёт тест без Wi-Fi. '+(off>Date.now()?'Запись закончится примерно через '+ts((off-Date.now())/1000)+', потом сверка. ':'Запись должна была закончиться, возможно, идёт сверка. ')+'Когда сеть DSO-KARTA появится, подключись к ней снова.':'Нет связи с ESP. Проверь, что телефон в сети DSO-KARTA.'}}lock=0}\n"
@@ -614,7 +706,8 @@ static void worker(void *a)
     for (;;) {
         while (!job) ulTaskNotifyTake(pdTRUE, portMAX_DELAY);   /* чужие уведомления не запускают тест */
         job = false;
-        if (rq.dur) {
+        if (rq.fmt) run_format(rq.khz);
+        else if (rq.dur) {
             if (!rq.wifi) {                    /* чистая память только после перезапуска */
                 K.req = rq; K.pending = 1;
                 vTaskDelay(pdMS_TO_TICKS(700));
@@ -650,8 +743,8 @@ static esp_err_t h_stat(httpd_req_t *r)
 {
     httpd_resp_set_type(r, "application/json");
     httpd_resp_set_hdr(r, "Cache-Control", "no-store");
-    SEND("{\"ph\":%u,\"busy\":%d,\"cur\":%u,\"rst\":%u,\"heap\":%u,\"card\":{\"ok\":%d,\"name\":\"%s\",\"mid\":%u,\"mb\":%u,\"free\":%u,\"fs\":\"%s\",\"clk\":%u,\"s\":[",
-         phase, busy, cur, rst, U(esp_get_free_heap_size()), C.ok, C.name, C.mid, U(C.mb), U(C.freemb), C.fs, U(C.clk));
+    SEND("{\"ph\":%u,\"busy\":%d,\"cur\":%u,\"rst\":%u,\"heap\":%u,\"idf\":\"%s\",\"fmt\":%u,\"fmsg\":\"%s\",\"card\":{\"ok\":%d,\"name\":\"%s\",\"mid\":%u,\"mb\":%u,\"free\":%u,\"fs\":\"%s\",\"clk\":%u,\"s\":[",
+         phase, busy, cur, rst, U(esp_get_free_heap_size()), esp_get_idf_version(), fmt_st, fmt_msg, C.ok, C.name, C.mid, U(C.mb), U(C.freemb), C.fs, U(C.clk));
     for (int i = 0; i < NSTEP; i++) SEND("%s[%u,\"%s\"]", i ? "," : "", C.s[i].st, C.s[i].t);
     SEND("]},\"r\":[");
     for (int i = 0; i < SL_N; i++) {
@@ -660,8 +753,8 @@ static esp_err_t h_stat(httpd_req_t *r)
              "\"avg\":%u,\"vmin\":%u,\"now\":%u,\"pmax\":%u,\"p50\":%u,\"p100\":%u,\"p200\":%u,\"buf\":%u,\"fnow\":%u,\"fmax\":%u,",
              i ? "," : "", q->state, q->wifi, q->verify, q->rst, U(q->khz), U(q->dur), U(q->bin_ms), U(q->ms), U(q->total), U(q->done),
              U(q->avg), U(q->vmin), U(q->now), U(q->pmax), U(q->p50), U(q->p100), U(q->p200), U(q->buf), U(q->fnow), U(q->fmax));
-        SEND("\"lost\":%u,\"nlost\":%u,\"werr\":%u,\"wbad\":%u,\"vdone\":%u,\"vbad\":%u,\"verr\":%u,\"rspd\":%u,\"nh\":%u,\"err\":\"%s\"}",
-             U(q->lost), U(q->nlost), U(q->werr), U(q->wbad), U(q->vdone), U(q->vbad), U(q->verr), U(q->rspd), U(q->nh), q->err);
+        SEND("\"lost\":%u,\"nlost\":%u,\"werr\":%u,\"wbad\":%u,\"vdone\":%u,\"vbad\":%u,\"verr\":%u,\"rspd\":%u,\"nh\":%u,\"name\":\"%s\",\"mb\":%u,\"err\":\"%s\"}",
+             U(q->lost), U(q->nlost), U(q->werr), U(q->wbad), U(q->vdone), U(q->vbad), U(q->verr), U(q->rspd), U(q->nh), q->name, U(q->mb), q->err);
     }
     SEND("]}");
     return httpd_resp_send_chunk(r, NULL, 0);
@@ -704,7 +797,8 @@ static esp_err_t h_go(httpd_req_t *r)
     k = k == 4 ? 4000 : k == 10 ? 10000 : 20000;
     kcheck = k;
     memset(&rq, 0, sizeof rq);
-    if (arg(r, "check", 0) == 0) {
+    if (arg(r, "fmt", 0) == 1) { rq.fmt = 1; rq.khz = k; }
+    else if (arg(r, "check", 0) == 0) {
         rq.slot = s < 0 || s >= SL_N ? 0 : s;
         rq.wifi = rq.slot != SL_NOWIFI;
         rq.verify = arg(r, "ver", 1);
