@@ -2,7 +2,8 @@
   Плата ESP32 для осциллографа DSO138. Сейчас умеет: прошивать DSO по SWD, как ST-Link Utility,
   со своей страницы, и обновлять саму себя с GitHub по кнопке.
 
-  Arduino IDE: плата "ESP32 Dev Module" или "DOIT ESP32 DEVKIT V1", Partition Scheme: Default 4MB with spiffs.
+  Arduino IDE: плата "ESP32 Dev Module" или "DOIT ESP32 DEVKIT V1", остальное по умолчанию.
+  Рядом с этим файлом, в той же папке esp, должен лежать partitions.csv: разметка памяти с запасом на будущее.
   Этот файл нужен для первой прошивки по USB, дальше сборки берутся с GitHub.
 
   DSO138, разъём J6:  DIO - D21   CLK - D22   GND - GND   (+3.3V не подключать!)
@@ -323,7 +324,7 @@ static void slots_init(void)
 }
 static bool sbegin(int s)
 {
-  if (!sp) return fail("Нет места под файлы: выбери Partition Scheme: Default 4MB with spiffs");
+  if (!sp) return fail("Нет места под файлы: прошей ESP из папки, где лежит partitions.csv");
   memset(&slots[s], 0, sizeof(slot_t));
   return !esp_partition_erase_range(sp, soff(s) + SLOT_MAX, 4096) || fail("Не стирается память ESP");
 }
@@ -761,9 +762,9 @@ static const char index_html[] =
   "$('ws').innerHTML=w.on?'<b class=\"g\">Подключена к '+esc(w.ssid)+'</b>, '+w.rssi+' дБм<br>Адрес в этой сети: <b>http://'+w.ip+'</b> или <b>http://dso.local</b>':'<span class=\"y\">ESP не в домашней сети</span>';\n"
   "let h=w.nets.map((n,i)=>'<div class=\"t\"><span>'+esc(n)+'</span><button onclick=\"wdel('+i+')\">×</button></div>').join('');if(h!=wt)$('wl').innerHTML=wt=h;\n"
   "$('wa').innerHTML=w.add==1?'Подключаюсь. Страница может на несколько секунд пропасть.':w.add==3?'<b class=\"r\">Не подключилась. Проверь пароль и что сеть 2,4 ГГц.</b>':w.add==2?'<b class=\"g\">Сеть сохранена</b>':'';\n"
-  "let g=S.gesp;$('ge').innerHTML='Стоит '+S.esp.ver+', сборка '+esc(S.esp.date)+(g.md5?'<br>На GitHub '+esc(g.ver)+', '+esc(g.date)+'<br>'+(g.md5==S.esp.md5?'<b class=\"g\">Стоит последняя сборка</b>':'<b class=\"y\">Есть новая сборка</b>'):'');\n"
+  "let g=S.gesp;$('ge').innerHTML='Стоит '+S.esp.ver+', сборка '+esc(S.esp.date)+(g.md5?'<br>На GitHub '+esc(g.ver)+', '+esc(g.date)+'<br>'+(g.md5==S.esp.md5?'<b class=\"g\">Стоит последняя сборка</b>':'<b class=\"y\">Есть новая сборка</b>'):'')+(S.part?'':'<br><b class=\"y\">Разметка памяти старая, места под новые функции мало. Прошей один раз по USB из папки, где рядом лежит partitions.csv.</b>');\n"
   "['con','dso','fl','ve','cd','er','ep','ul','ck','ot'].forEach(i=>$(i).disabled=!!b);document.querySelectorAll('[data-j]').forEach(x=>x.disabled=!!b);if(!w.on)$('dso').disabled=$('ck').disabled=$('ot').disabled=true;\n"
-  "if(!S.store)$('bk').innerHTML='<b class=\"r\">В ESP нет места под файлы. В Arduino IDE выбери Partition Scheme: Default 4MB with spiffs.</b>'}\n"
+  "if(!S.store)$('bk').innerHTML='<b class=\"r\">В ESP нет места под файлы. Прошей её по USB из папки, где лежит partitions.csv.</b>'}\n"
   "async function poll(){if(lock)return;lock=1;try{let a=new AbortController(),t=setTimeout(()=>a.abort(),4000);S=await(await fetch('/s',{signal:a.signal})).json();clearTimeout(t);if(build&&build!=S.esp.md5){location.reload();return}build=S.esp.md5;fail=0;$('net').style.display='none';draw();if(!S.busy&&tab=='b'){if(live)await dump();if(V.length)await watch()}if(scan&&tab=='c')await nets(0)}catch(e){if(++fail>2){$('net').style.display='block';$('net').textContent='Нет связи с ESP. Проверь, что ты в сети DSO-ESP или в домашней сети вместе с ней.'}}lock=0}\n"
   "setInterval(poll,700);poll();\n"
   "</script></body></html>\n";
@@ -814,8 +815,8 @@ static esp_err_t h_stat(httpd_req_t *r)
 {
   char a[260], b[260];
   json(r);
-  SEND("{\"busy\":%u,\"pct\":%u,\"step\":\"%s\",\"res\":%u,\"msg\":\"%s\",\"up\":%u,\"heap\":%u,\"dirty\":%u,\"store\":%d,",
-       busy, pct, js(step_, a, sizeof a), result, js(msg_, b, sizeof b), U(millis() / 1000), U(ESP.getFreeHeap()), prefs.getBool("dirty", false), sp != NULL);
+  SEND("{\"busy\":%u,\"pct\":%u,\"step\":\"%s\",\"res\":%u,\"msg\":\"%s\",\"up\":%u,\"heap\":%u,\"dirty\":%u,\"store\":%d,\"part\":%d,",
+       busy, pct, js(step_, a, sizeof a), result, js(msg_, b, sizeof b), U(millis() / 1000), U(ESP.getFreeHeap()), prefs.getBool("dirty", false), sp != NULL, esp_ota_get_running_partition()->size >= 0x1C0000);
   SEND("\"chip\":{\"ok\":%u,\"id\":%u,\"dev\":%u,\"rev\":%u,\"kb\":%u,\"page\":%u,\"rdp\":%u,\"wrp\":%u,\"halt\":%u,\"swap\":%u,\"khz\":%u,\"same\":%u,\"uid\":\"%08X%08X%08X\"},",
        chip.ok, U(chip.id), chip.dev, chip.rev, chip.kb, chip.page, chip.rdp, U(chip.wrp), chip.halted, chip.swapped, U(chip.khz), chip.same, U(chip.uid[2]), U(chip.uid[1]), U(chip.uid[0]));
   SEND("\"slot\":[");

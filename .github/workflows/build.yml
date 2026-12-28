@@ -21,7 +21,7 @@ jobs:
       - name: Сборка
         run: |
           set -o pipefail
-          $HOME/bin/arduino-cli compile --fqbn esp32:esp32:esp32:PartitionScheme=default --output-dir out esp 2>&1 | tee log.txt
+          $HOME/bin/arduino-cli compile --fqbn esp32:esp32:esp32:PartitionScheme=default --build-property upload.maximum_size=1835008 --output-dir out esp 2>&1 | tee log.txt
           tail -3 log.txt | while read l; do echo "::notice::$l"; done
       - name: Ошибки
         if: failure()
