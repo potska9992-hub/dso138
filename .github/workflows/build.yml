@@ -12,19 +12,27 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Менялась ли прошивка ESP
+        id: esp
+        run: |
+          echo "tree=$(git rev-parse HEAD:esp)-$(grep -o 'esp32:esp32@[0-9.]*' .github/workflows/build.yml | head -1)" | tee -a $GITHUB_OUTPUT > tree.txt
+          git clone -q -b firmware --depth 1 https://github.com/${{ github.repository }} old || mkdir -p old
+          if cmp -s tree.txt old/esp/src.txt; then echo "same=1" >> $GITHUB_OUTPUT; echo "::notice::ESP не менялась, оставляю прежнюю сборку"; fi
       - name: Компилятор
+        if: steps.esp.outputs.same != '1'
         run: |
           mkdir -p $HOME/bin
           curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh | BINDIR=$HOME/bin sh
           $HOME/bin/arduino-cli core update-index
           $HOME/bin/arduino-cli core install esp32:esp32@3.3.12
       - name: Сборка
+        if: steps.esp.outputs.same != '1'
         run: |
           set -o pipefail
           $HOME/bin/arduino-cli compile --fqbn esp32:esp32:esp32:PartitionScheme=default --build-property upload.maximum_size=1835008 --output-dir out esp 2>&1 | tee log.txt
           tail -3 log.txt | while read l; do echo "::notice::$l"; done
       - name: Ошибки
-        if: failure()
+        if: failure() && hashFiles('log.txt') != ''
         run: grep -E "error|Error" log.txt | head -20 | while read l; do echo "::error::$l"; done
       - name: Публикация в ветку firmware
         run: |
@@ -34,7 +42,9 @@ jobs:
             mkdir -p pub/$1; cp "$2" pub/$1/$M.bin
             echo "$3 $M $(stat -c%s "$2") $4" | tee pub/$1/version.txt
           }
-          put esp out/esp.ino.bin $(sed -n 's/^#define FW_VER "\(.*\)"/\1/p' esp/esp.ino) "$(date '+%Y-%m-%d %H:%M')"
+          if [ -f out/esp.ino.bin ]; then put esp out/esp.ino.bin $(sed -n 's/^#define FW_VER "\(.*\)"/\1/p' esp/esp.ino) "$(date '+%Y-%m-%d %H:%M')"
+          else mkdir -p pub/esp; cp old/esp/* pub/esp/; fi
+          cp tree.txt pub/esp/src.txt
           set -o pipefail
           # эталон 1.0 менять нельзя
           echo "7a6839ef769665aaa2c3d5ed4e6baaf8  dso_fw/1.0.bin" | md5sum -c
@@ -46,6 +56,7 @@ jobs:
             echo "$v $M $(stat -c%s "$f") $d $t"
           done > pub/dso/list.txt
           cat pub/dso/list.txt
+          cp dso_fw/*.LICENSE.txt pub/dso/
           # для первой сборки ESP, она знала только одну прошивку
           echo "1.0 7a6839ef769665aaa2c3d5ed4e6baaf8 22212 2026-12-27 00:00" > pub/dso/version.txt
           cd pub

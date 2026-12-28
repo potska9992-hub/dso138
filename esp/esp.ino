@@ -711,7 +711,7 @@ static const char index_html[] =
   "*{box-sizing:border-box}body{margin:0;background:#10151b;color:#e8edf2;font:16px/1.4 system-ui,sans-serif;padding:12px;max-width:640px;margin:auto}\n"
   "h1{font-size:21px;margin:4px 0 10px}h2{font-size:17px;margin:0 0 8px}.b{background:#1a222b;border-radius:12px;padding:14px;margin-bottom:12px}.g{color:#4cd07d}.r{color:#ff6b6b}.y{color:#ffc24d}.m{color:#93a1ae;font-size:14px}\n"
   "button{font:inherit;font-weight:600;border:0;border-radius:10px;padding:12px;width:100%;background:#2f7df6;color:#fff;margin-top:8px;cursor:pointer}button:hover{filter:brightness(1.12)}button.q{background:#2b3641}button.x{background:#8e2f2f}button:disabled{opacity:.4;cursor:default}\n"
-  ".w2{display:grid;grid-template-columns:1fr 1fr;gap:8px}.w3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px}\n"
+  ".w2{display:grid;grid-template-columns:1fr 1fr;gap:8px}.w3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}.w3 button{padding:12px 2px;font-size:15px}\n"
   "input,select{font:inherit;background:#10151b;color:inherit;border:1px solid #3a4753;border-radius:8px;padding:9px;width:100%}label{display:block;margin:9px 0 4px;color:#b9c4ce}\n"
   ".p{height:16px;background:#10151b;border-radius:8px;overflow:hidden;margin:6px 0 4px}.p i{display:block;height:100%;width:0;background:#2f7df6;transition:width .3s}\n"
   "#tabs{display:flex;gap:6px;margin-bottom:12px}#tabs button{margin:0;background:#1a222b;padding:10px 4px}#tabs button.n{background:#2f7df6}\n"
