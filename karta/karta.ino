@@ -564,13 +564,13 @@ static const char index_html[] =
   "if(r.st==1)return r.lost||r.werr?'<p class=\"r\"><b>Уже есть потери или ошибки</b></p>':'';\n"
   "if(r.st==4)return'<p class=\"r\"><b>Тест не прошёл.</b> '+esc(r.err)+'</p>';\n"
   "if(r.st==3)o.push('<b class=\"y\">Остановлен вручную.</b>');\n"
-  "if(i<2){if(r.lost){bad=1;o.push('<b class=\"r\">Поток терялся: '+mb(r.lost)+' МБ, разрывов '+r.nlost+'.</b>')}else if(r.st==2)o.push('<b class=\"g\">Поток записан без потерь.</b> Запас буфера '+Math.round(100-100*r.fmax/r.buf)+' %.')}\n"
+  "if(i<2){if(r.lost){bad=1;o.push('<b class=\"r\">Поток терялся: '+Math.ceil(r.lost/1e3)+' КБ, разрывов '+r.nlost+'.</b>')}else if(r.st==2)o.push('<b class=\"g\">Поток записан без потерь.</b> Запас буфера '+Math.round(100-100*r.fmax/r.buf)+' %.')}\n"
   "if(r.werr||r.wbad){bad=1;o.push('<b class=\"r\">Ошибок записи: '+r.werr+', не записано блоков: '+r.wbad+'.</b>')}\n"
   "if(r.ver&&r.vdone){if(r.vbad||r.verr){bad=1;o.push('<b class=\"r\">Сверка: плохих блоков '+r.vbad+', ошибок чтения '+r.verr+'.</b>')}else o.push('Сверено '+mb(r.vdone*CH)+' МБ, <b class=\"g\">все данные совпали.</b>')}\n"
   "if(r.err&&bad)o.push(esc(r.err)+'. Попробуй частоту ниже: если пройдёт, дело в проводах или питании.');\n"
   "return'<p>'+o.join(' ')+'</p>'}\n"
   "function kv(r,i){let a=[['Записано',mb(r.done*CH)+' МБ'],['Скорость карты',r.avg+' КБ/с'],['Самая низкая',r.vmin+' КБ/с'],['Долгая запись',(r.pmax/10).toFixed(0)+' мс'],['Дольше 100 мс',r.p100+' раз'],['Дольше 200 мс',r.p200+' раз']];\n"
-  "if(i<2)a.push(['Буфер сейчас',Math.round(r.fnow/1024)+' КБ'],['Буфер максимум',Math.round(r.fmax/1024)+' из '+Math.round(r.buf/1024)+' КБ'],['Потеряно',mb(r.lost)+' МБ'],['Ошибок записи',r.werr]);\n"
+  "if(i<2)a.push(['Буфер сейчас',Math.round(r.fnow/1024)+' КБ'],['Буфер максимум',Math.round(r.fmax/1024)+' из '+Math.round(r.buf/1024)+' КБ'],['Потеряно',Math.ceil(r.lost/1e3)+' КБ'],['Ошибок записи',r.werr]);\n"
   "if(r.vdone)a.push(['Скорость чтения',r.rspd+' КБ/с'],['Плохих блоков',r.vbad]);\n"
   "return a.map(x=>'<div><span>'+x[0]+'</span><b>'+x[1]+'</b></div>').join('')}\n"
   "function plot(id,d,c,line,min){let v=$(id),w=v.clientWidth*2,h=220,g=v.getContext('2d');v.width=w;v.height=h;let m=Math.max(min,line||0,...d)*1.08;\n"
@@ -590,7 +590,7 @@ static const char index_html[] =
   "if(sh){$('rt').textContent=NM[view]+', '+r.khz/1000+' МГц, '+(r.st==1?'идёт':ts(r.ms/1000));$('vd').innerHTML=verdict(r,view);$('kv').innerHTML=kv(r,view)}\n"
   "let a=S.r.map((r,i)=>[r,i]).filter(x=>x[0].st>1);$('cmp').style.display=a.length>1?'':'none';\n"
   "if(a.length>1){let R=(n,f)=>'<tr><td>'+n+'</td>'+a.map(x=>'<td>'+f(x[0],x[1])+'</td>').join('')+'</tr>';\n"
-  "$('tb').innerHTML='<tr><td></td>'+a.map(x=>'<th>'+NM[x[1]]+'</th>').join('')+'</tr>'+R('Время',r=>ts(r.ms/1000))+R('Частота, МГц',r=>r.khz/1000)+R('Скорость, КБ/с',r=>r.avg)+R('Самая низкая',r=>r.vmin)+R('Долгая запись, мс',r=>(r.pmax/10).toFixed(0))+R('Дольше 100 мс',r=>r.p100)+R('Буфер, КБ',(r,i)=>i==2?'':Math.round(r.fmax/1024)+' из '+Math.round(r.buf/1024))+R('Потеряно, МБ',(r,i)=>i==2?'':mb(r.lost))+R('Ошибок',r=>r.werr+r.verr)+R('Плохих блоков',r=>r.ver?r.vbad+r.wbad:'не сверяли')}}\n"
+  "$('tb').innerHTML='<tr><td></td>'+a.map(x=>'<th>'+NM[x[1]]+'</th>').join('')+'</tr>'+R('Время',r=>ts(r.ms/1000))+R('Частота, МГц',r=>r.khz/1000)+R('Скорость, КБ/с',r=>r.avg)+R('Самая низкая',r=>r.vmin)+R('Долгая запись, мс',r=>(r.pmax/10).toFixed(0))+R('Дольше 100 мс',r=>r.p100)+R('Буфер, КБ',(r,i)=>i==2?'':Math.round(r.fmax/1024)+' из '+Math.round(r.buf/1024))+R('Потеряно, КБ',(r,i)=>i==2?'':Math.ceil(r.lost/1e3))+R('Ошибок',r=>r.werr+r.verr)+R('Плохих блоков',r=>r.ver?r.vbad+r.wbad:'не сверяли')}}\n"
   "let tick=0,lock=0;\n"
   "async function poll(){if(lock)return;lock=1;try{let ac=new AbortController(),t=setTimeout(()=>ac.abort(),4000);S=await(await fetch('/s',{signal:ac.signal})).json();clearTimeout(t);fail=0;off=0;$('net').style.display='none';draw();\n"
   "if(tick++%2==0||lastPh!=S.ph){if(S.busy||lastPh!=S.ph||tick<3||!plot.done){await hist();plot.done=1}}lastPh=S.ph}catch(e){if(++fail>1||off){$('net').style.display='block';$('net').textContent=off?'Идёт тест без Wi-Fi. '+(off>Date.now()?'Запись закончится примерно через '+ts((off-Date.now())/1000)+', потом сверка. ':'Запись должна была закончиться, возможно, идёт сверка. ')+'Когда сеть DSO-KARTA появится, подключись к ней снова.':'Нет связи с ESP. Проверь, что телефон в сети DSO-KARTA.'}}lock=0}\n"
@@ -598,7 +598,7 @@ static const char index_html[] =
   "</script></body></html>\n";
 /* Тест карты памяти для самописца DSO138. ESP32 DevKit, своя страница по Wi-Fi. */
 
-static volatile bool busy, wifi_on;
+static volatile bool busy, wifi_on, job;   /* job: есть новое задание */
 static req_t rq;
 static TaskHandle_t work;
 static uint8_t rst;
@@ -612,7 +612,8 @@ static void worker(void *a)
         xTaskNotifyGive((TaskHandle_t)a);
     }
     for (;;) {
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        while (!job) ulTaskNotifyTake(pdTRUE, portMAX_DELAY);   /* чужие уведомления не запускают тест */
+        job = false;
         if (rq.dur) {
             if (!rq.wifi) {                    /* чистая память только после перезапуска */
                 K.req = rq; K.pending = 1;
@@ -712,6 +713,7 @@ static esp_err_t h_go(httpd_req_t *r)
     }
     busy = true;
     esp_err_t e = ok(r, "ok");
+    job = true;
     xTaskNotifyGive(work);
     return e;
 }
@@ -770,7 +772,7 @@ void setup()
     xTaskCreatePinnedToCore(worker, "work", 6144, xTaskGetCurrentTaskHandle(), 6, &work, 1);
     if (alone) ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
     wifi_start();
-    if (!alone && !busy) { busy = true; rq.dur = 0; xTaskNotifyGive(work); }
+    if (!alone && !busy) { busy = true; rq.dur = 0; job = true; xTaskNotifyGive(work); }
 }
 
 void loop() { vTaskDelete(NULL); }
