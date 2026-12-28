@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ['esp/**', 'dso138_v1.0.bin', '.github/workflows/build.yml']
+    paths: ['esp/**', 'dso_fw/**', '.github/workflows/build.yml']
 permissions:
   contents: write
 concurrency: firmware
@@ -35,7 +35,19 @@ jobs:
             echo "$3 $M $(stat -c%s "$2") $4" | tee pub/$1/version.txt
           }
           put esp out/esp.ino.bin $(sed -n 's/^#define FW_VER "\(.*\)"/\1/p' esp/esp.ino) "$(date '+%Y-%m-%d %H:%M')"
-          put dso dso138_v1.0.bin 1.0 "$(date -r dso138_v1.0.bin '+%Y-%m-%d %H:%M')"
+          set -o pipefail
+          # эталон 1.0 менять нельзя
+          echo "7a6839ef769665aaa2c3d5ed4e6baaf8  dso_fw/1.0.bin" | md5sum -c
+          mkdir -p pub/dso
+          grep -v '^#' dso_fw/list.txt | grep '|' | while IFS='|' read -r v d t; do
+            v=$(echo $v); d=$(echo $d); t=$(echo $t); f="dso_fw/$v.bin"
+            [ -f "$f" ] || { echo "::error::нет файла $f"; exit 1; }
+            M=$(md5sum "$f" | cut -d' ' -f1); cp "$f" pub/dso/$M.bin
+            echo "$v $M $(stat -c%s "$f") $d $t"
+          done > pub/dso/list.txt
+          cat pub/dso/list.txt
+          # для первой сборки ESP, она знала только одну прошивку
+          echo "1.0 7a6839ef769665aaa2c3d5ed4e6baaf8 22212 2026-12-27 00:00" > pub/dso/version.txt
           cd pub
           git init -q -b firmware
           git config user.name github-actions

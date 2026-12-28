@@ -50,13 +50,17 @@ typedef struct {          /* что узнали о чипе */
   uint8_t  ok, rdp, halted, swapped, same;
   uint16_t dev, rev, kb, page;
   uint32_t id, uid[3], wrp, khz;
+  char     ver[16];
 } chip_t;
 typedef bool (*sink_t)(uint32_t off, const uint8_t *b, uint32_t n);
-typedef struct { char ver[12], md5[36], date[20]; uint32_t size; } gh_t;
-enum { J_NONE, J_CONNECT, J_FLASH, J_RESTORE, J_VERIFY, J_ERASE, J_UNLOCK, J_RESET, J_HALT, J_RUN, J_CHECK, J_DSO, J_OTA };
+typedef struct { char ver[16], md5[36], date[20], about[120]; uint32_t size; } gh_t;
+#define NFW 12
+enum { J_NONE, J_CONNECT, J_FLASH, J_RESTORE, J_VERIFY, J_ERASE, J_UNLOCK, J_RESET, J_HALT, J_RUN, J_CHECK, J_DSO, J_OTA, J_LIST };
 
 static chip_t  chip;
-static gh_t    ghEsp, ghDso;
+static gh_t    ghEsp, fw[NFW];                 /* fw: прошивки DSO на GitHub, новые сверху */
+static volatile int nfw;
+static char    pickMd5[36];
 static slot_t  slots[S_N];
 static Preferences prefs;
 static SemaphoreHandle_t swdLock;
@@ -371,9 +375,15 @@ static bool chip_md5(uint32_t len, char *out)
 }
 static void which(void)
 {
-  char t[36];
-  chip.same = 0;
-  if (chip.ok && !chip.rdp && ghDso.size && chip_md5(ghDso.size, t)) chip.same = strcmp(t, ghDso.md5) ? 2 : 1;
+  char t[36] = ""; uint32_t was = 0;
+  chip.same = 0; chip.ver[0] = 0;
+  if (!chip.ok || chip.rdp) return;
+  for (int i = 0; i < nfw; i++) {
+    if (fw[i].size > chip.kb * 1024u) continue;
+    if (fw[i].size != was) { if (!chip_md5(fw[i].size, t)) return; was = fw[i].size; }
+    if (!strcmp(t, fw[i].md5)) { chip.same = 1; strcpy(chip.ver, fw[i].ver); return; }
+    chip.same = 2;
+  }
 }
 static bool backup(void)
 {
@@ -515,7 +525,7 @@ static bool fetch(const char *path, sink_t f, uint32_t *got)
   esp_http_client_close(h); esp_http_client_cleanup(h);
   return ok;
 }
-static char txt[160];
+static char txt[2600];
 static bool to_txt(uint32_t o, const uint8_t *b, uint32_t n)
 {
   if (o + n >= sizeof txt) return fail("Непонятный ответ GitHub");
@@ -524,13 +534,33 @@ static bool to_txt(uint32_t o, const uint8_t *b, uint32_t n)
 static bool ghver(const char *path, gh_t *g)
 {
   uint32_t got; gh_t t; memset(&t, 0, sizeof t);
-  unsigned z = 0;
+  unsigned z = 0;                              /* версия md5 размер дата время */
   char d[12] = "", c[8] = "";
   txt[0] = 0;
   if (!fetch(path, to_txt, &got)) return false;
-  if (sscanf(txt, "%11s %35s %u %11s %7s", t.ver, t.md5, &z, d, c) < 3 || strlen(t.md5) != 32 || !z) return fail("Непонятный ответ GitHub");
+  if (sscanf(txt, "%15s %35s %u %11s %7s", t.ver, t.md5, &z, d, c) < 3 || strlen(t.md5) != 32 || !z) return fail("Непонятный ответ GitHub");
   t.size = z; snprintf(t.date, sizeof t.date, "%s %s", d, c);
   *g = t;
+  return true;
+}
+/* список прошивок DSO: в строке версия md5 размер дата описание */
+static bool ghlist(void)
+{
+  uint32_t got; int k = 0;
+  txt[0] = 0;
+  if (!fetch("dso/list.txt", to_txt, &got)) return false;
+  static gh_t t[NFW];
+  memset(t, 0, sizeof t);
+  char *sv = NULL;
+  for (char *l = strtok_r(txt, "\n", &sv); l && k < NFW; l = strtok_r(NULL, "\n", &sv)) {
+    unsigned z = 0; int o = 0;
+    if (sscanf(l, "%15s %35s %u %19s %n", t[k].ver, t[k].md5, &z, t[k].date, &o) < 4 || strlen(t[k].md5) != 32 || !z || z > SLOT_MAX) { memset(&t[k], 0, sizeof t[k]); continue; }
+    t[k].size = z;
+    if (o) { snprintf(t[k].about, sizeof t[k].about, "%s", l + o); int c = strlen(t[k].about); if (c == sizeof t[k].about - 1) { while (c && (t[k].about[c - 1] & 0xC0) == 0x80) c--; if (c) t[k].about[c - 1] = 0; } }
+    k++;
+  }
+  if (!k) return fail("Непонятный ответ GitHub");
+  nfw = 0; memcpy(fw, t, sizeof fw); nfw = k;
   return true;
 }
 static uint32_t want; static int pa, pb; static MD5Builder *dm;
@@ -546,23 +576,25 @@ static bool do_check(void)
   say(20, "Смотрю, что лежит на GitHub");
   if (!ghver("esp/version.txt", &ghEsp)) return false;
   say(60, "Смотрю, что лежит на GitHub");
-  if (!ghver("dso/version.txt", &ghDso)) return false;
+  if (!ghlist()) return false;
   return good(strcmp(ghEsp.md5, myMd5) ? "Для ESP есть новая сборка" : "На ESP стоит последняя сборка");
 }
-static bool do_dso(void)
+static bool do_dso(void)                       /* поставить выбранную в списке прошивку */
 {
-  char p[60]; uint32_t got;
+  char p[60]; uint32_t got; gh_t g; int i = 0;
   say(1, "Проверяю GitHub");
-  if (!ghver("dso/version.txt", &ghDso)) return false;
-  if (ghDso.size > SLOT_MAX) return fail("Файл на GitHub больше 128 КБ");
-  if (strcmp(slots[S_WORK].md5, ghDso.md5) || slots[S_WORK].addr != FBASE) {
+  if (!ghlist()) return false;
+  while (i < nfw && strcmp(fw[i].md5, pickMd5)) i++;
+  if (i == nfw) return fail("Этой сборки на GitHub уже нет, список обновлён. Выбери прошивку ещё раз");
+  g = fw[i];
+  if (strcmp(slots[S_WORK].md5, g.md5) || slots[S_WORK].addr != FBASE) {
     if (!sbegin(S_WORK)) return false;
-    MD5Builder m; m.begin(); dm = &m; want = ghDso.size; pa = 1; pb = 2;
-    snprintf(p, sizeof p, "dso/%s.bin", ghDso.md5);
+    MD5Builder m; m.begin(); dm = &m; want = g.size; pa = 1; pb = 2;
+    snprintf(p, sizeof p, "dso/%s.bin", g.md5);
     if (!fetch(p, to_slot, &got)) return false;
     m.calculate();
-    if (got != ghDso.size || strcmp(m.toString().c_str(), ghDso.md5)) return fail("Файл скачался с ошибкой, попробуй ещё раз. DSO не тронут");
-    char nm[48]; snprintf(nm, sizeof nm, "DSO %s с GitHub", ghDso.ver);
+    if (got != g.size || strcmp(m.toString().c_str(), g.md5)) return fail("Файл скачался с ошибкой, попробуй ещё раз. DSO не тронут");
+    char nm[48]; snprintf(nm, sizeof nm, "DSO %s с GitHub", g.ver);
     if (!send_(S_WORK, got, FBASE, nm)) return false;
   }
   return do_flash(S_WORK);
@@ -599,7 +631,7 @@ static void worker(void *)
     while (!job) ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
     int j = job; job = J_NONE;
     result = 0; msg_[0] = 0; say(0, "Начинаю");
-    bool chipjob = j != J_CHECK && j != J_OTA;
+    bool chipjob = j != J_CHECK && j != J_OTA && j != J_LIST;
     if (chipjob) xSemaphoreTake(swdLock, portMAX_DELAY);
     switch (j) {
       case J_CONNECT: if (begin_chip()) { which(); good("DSO на связи"); } break;
@@ -614,6 +646,7 @@ static void worker(void *)
       case J_CHECK:   do_check(); break;
       case J_DSO:     do_dso(); break;
       case J_OTA:     do_ota(); break;
+      case J_LIST:    say(30, "Смотрю список прошивок на GitHub"); if (ghlist()) good("Список прошивок получен"); break;
     }
     if (chipjob) { pins_off(); xSemaphoreGive(swdLock); }
     step_[0] = 0; busy = 0;
@@ -705,7 +738,7 @@ static const char index_html[] =
   "<div class=\"b\" id=\"job\" style=\"display:none\"><div id=\"js\"></div><div class=\"p\" id=\"jp\"><i id=\"jb\"></i></div></div>\n"
   "<div id=\"ta\" class=\"two\"><div>\n"
   "<div class=\"b\"><h2>DSO</h2><div id=\"chip\" class=\"m\">Ещё не подключались</div><button id=\"con\">Подключиться</button><div class=\"w3\"><button class=\"q\" data-j=\"7\">Сброс</button><button class=\"q\" data-j=\"8\">Стоп</button><button class=\"q\" data-j=\"9\">Пуск</button></div></div>\n"
-  "<div class=\"b\"><h2>Прошивка с GitHub</h2><div id=\"gd\" class=\"m\"></div><button id=\"dso\">Обновить DSO с GitHub</button></div></div><div>\n"
+  "<div class=\"b\"><h2>Прошивки DSO на GitHub</h2><div id=\"gd\"></div><button class=\"q\" id=\"dl\">Обновить список</button></div></div><div>\n"
   "<div class=\"b\"><h2>Прошить свой файл</h2><input type=\"file\" id=\"f\" accept=\".bin,.hex\"><div id=\"ab\"><label>Адрес для .bin</label><input id=\"fa\" value=\"0x08000000\"></div><div id=\"fi\" class=\"m\" style=\"margin-top:8px\"></div>\n"
   "<button id=\"fl\">Прошить</button><button class=\"q\" id=\"ve\">Только сравнить с чипом</button></div>\n"
   "<div class=\"b\"><h2>Копия прежней прошивки</h2><div id=\"bk\" class=\"m\"></div><div class=\"w2\"><button id=\"rs\">Вернуть как было</button><button class=\"q\" id=\"bd\">Скачать копию</button></div><button class=\"q\" id=\"cd\">Скачать то, что в чипе сейчас</button></div>\n"
@@ -717,7 +750,7 @@ static const char index_html[] =
   "<div id=\"wp\" style=\"display:none\"><label id=\"wn\"></label><input id=\"pw\" type=\"text\" autocomplete=\"off\" autocapitalize=\"off\" placeholder=\"Пароль сети\"><button id=\"wc\">Подключить</button></div><div id=\"wa\" style=\"margin-top:8px\"></div></div>\n"
   "<div class=\"b\"><h2>Прошивка ESP</h2><div id=\"ge\" class=\"m\"></div><button class=\"q\" id=\"ck\">Проверить обновление</button><button id=\"ot\">Обновить ESP</button></div></div>\n"
   "<script>\n"
-  "const $=i=>document.getElementById(i),J={con:1,flash:2,rest:3,ver:4,erase:5,unl:6,check:10,dso:11,ota:12};let S=null,tab='a',fail=0,F=null,pick=null,live=0,lock=0,build='',wasB=0,V=[];\n"
+  "const $=i=>document.getElementById(i),J={con:1,flash:2,rest:3,ver:4,erase:5,unl:6,check:10,dso:11,ota:12,list:13};let S=null,tab='a',fail=0,F=null,pick=null,live=0,lock=0,build='',wasB=0,V=[];\n"
   "try{V=JSON.parse(localStorage.v||'[]')}catch(e){}\n"
   "const esc=t=>String(t).replace(/[<>&\"]/g,c=>'&#'+c.charCodeAt(0)+';'),hx=(v,n)=>(v>>>0).toString(16).toUpperCase().padStart(n,'0'),kb=n=>n<1024?n+' байт':(n/1024).toFixed(1)+' КБ',wh=t=>t?new Date(t*1000).toLocaleString('ru-RU',{day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit'}):'время неизвестно';\n"
   "const DEV={0x410:'STM32F103 (средний)',0x412:'STM32F103 (малый)',0x414:'STM32F103 (большой)',0x418:'STM32F105/107',0x420:'STM32F100',0x428:'STM32F100 (большой)'};\n"
@@ -726,7 +759,7 @@ static const char index_html[] =
   "function show(t){tab=t;['a','b','c'].forEach(i=>$('t'+i).style.display=i==t?'':'none');document.querySelectorAll('#tabs button').forEach(b=>b.className=b.dataset.t==t?'n':'')}\n"
   "document.querySelectorAll('#tabs button').forEach(b=>b.onclick=()=>show(b.dataset.t));show('a');\n"
   "$('con').onclick=()=>run(J.con);document.querySelectorAll('[data-j]').forEach(b=>b.onclick=()=>run(b.dataset.j));\n"
-  "$('dso').onclick=()=>{if(confirm('Прошить DSO последней прошивкой с GitHub?\\n\\nТо, что стоит сейчас, сохранится в копию.'))run(J.dso)};\n"
+  "let gt='',asked=0;$('dl').onclick=()=>run(J.list);function put(i){let f=S.fw[i];if(confirm('Поставить в DSO прошивку '+f.v+' от '+f.d+'?\\n\\n'+f.t+'\\n\\nТо, что стоит сейчас, сохранится в копию.'))run(J.dso,'&m='+f.md5)}\n"
   "$('rs').onclick=()=>{let b=S.slot[1];if(confirm('Вернуть в DSO копию от '+wh(b.when)+'?'))run(J.rest)};$('bd').onclick=()=>location='/slot?s=1';\n"
   "$('cd').onclick=()=>{if(!S.chip.ok){alert('Сначала нажми «Подключиться»');return}location='/mem?f=1&a=0x08000000&n='+S.chip.kb*1024};\n"
   "$('er').onclick=()=>{if(confirm('Стереть весь чип?\\n\\nDSO перестанет работать, пока его снова не прошьёшь. Копия сохранится.'))run(J.erase,'&a=0&b=0')};\n"
@@ -756,14 +789,15 @@ static const char index_html[] =
   "async function wdel(i){if(!confirm('Забыть сеть '+S.wifi.nets[i]+'?'))return;let t=await post('/wifi?del='+i).catch(()=>'Нет связи с ESP');if(t!='ok')alert(t);poll()}\n"
   "let wt='';function draw(){let c=S.chip,b=S.busy,w=S.wifi;\n"
   "$('job').style.display=b||S.res?'':'none';$('jp').style.display=b?'':'none';$('jb').style.width=S.pct+'%';$('js').innerHTML=b?esc(S.step)+' <span class=\"m\">'+S.pct+' %</span>':'<b class=\"'+(S.res==1?'g':'r')+'\">'+esc(S.msg)+'</b>';\n"
-  "$('chip').innerHTML=c.ok?'<div class=\"kv\"><span>Чип</span><b>'+(DEV[c.dev]||'код 0x'+hx(c.dev,3))+'</b><span>Память</span><b>'+c.kb+' КБ, страница '+c.page/1024+' КБ</b><span>Прошивка</span><b>'+(c.same==1?'<span class=\"g\">последняя с GitHub</span>':c.same==2?'не та, что на GitHub':'не сверялась')+'</b><span>Процессор</span><b>'+(c.halt?'<span class=\"y\">остановлен</span>':'работает')+'</b><span>Защита чтения</span><b>'+(c.rdp?'<span class=\"r\">включена</span>':'нет')+'</b><span>Номер</span><b style=\"overflow-wrap:anywhere;font-weight:400\">'+c.uid+'</b><span>Связь</span><b>'+c.khz+' кГц'+(c.swap?', <span class=\"y\">DIO и CLK перепутаны, работаю и так</span>':'')+'</b></div>':'Нажми «Подключиться». Провода: DIO на D21, CLK на D22, земля на землю.';\n"
-  "$('gd').innerHTML=S.gdso.md5?'Версия '+esc(S.gdso.ver)+', сборка '+esc(S.gdso.date)+(c.same==1?'<br><b class=\"g\">Уже стоит в DSO</b>':''):w.on?'Нажми, ESP сама скачает последнюю прошивку и прошьёт DSO.':'<span class=\"y\">ESP не в домашней сети. Подключи её на вкладке «Связь».</span>';\n"
+  "$('chip').innerHTML=c.ok?'<div class=\"kv\"><span>Чип</span><b>'+(DEV[c.dev]||'код 0x'+hx(c.dev,3))+'</b><span>Память</span><b>'+c.kb+' КБ, страница '+c.page/1024+' КБ</b><span>Прошивка</span><b>'+(c.same==1?'<span class=\"g\">версия '+esc(c.ver)+'</span>':c.same==2?'<span class=\"y\">нет в списке GitHub</span>':'не сверялась')+'</b><span>Процессор</span><b>'+(c.halt?'<span class=\"y\">остановлен</span>':'работает')+'</b><span>Защита чтения</span><b>'+(c.rdp?'<span class=\"r\">включена</span>':'нет')+'</b><span>Номер</span><b style=\"overflow-wrap:anywhere;font-weight:400\">'+c.uid+'</b><span>Связь</span><b>'+c.khz+' кГц'+(c.swap?', <span class=\"y\">DIO и CLK перепутаны, работаю и так</span>':'')+'</b></div>':'Нажми «Подключиться». Провода: DIO на D21, CLK на D22, земля на землю.';\n"
+  "let q=S.fw.map((f,i)=>'<div class=\"t\"><span><b>'+esc(f.v)+'</b> <span class=\"m\">'+esc(f.d)+', '+f.kb+' КБ</span>'+(f.t?'<br><span class=\"m\">'+esc(f.t)+'</span>':'')+(c.same==1&&c.ver==f.v?'<br><b class=\"g\">Стоит сейчас</b>':'')+'</span><button style=\"background:#2f7df6;padding:9px 13px\"'+(b||!w.on?' disabled':'')+' onclick=\"put('+i+')\">Поставить</button></div>').join('')||'<div class=\"m\">'+(w.on?'Список ещё не загружен.':'')+'</div>';if(!w.on)q+='<div class=\"y\" style=\"margin-top:6px\">ESP не в домашней сети. Подключи её на вкладке «Связь».</div>';if(q!=gt)$('gd').innerHTML=gt=q;\n"
+  "if(w.on&&!b&&!S.fw.length&&!asked&&!S.res){asked=1;setTimeout(()=>run(J.list),0)}\n"
   "let k=S.slot[1];$('bk').innerHTML=k.len?wh(k.when)+', '+kb(k.len)+(S.dirty?'<br><b class=\"y\">Прошлая прошивка оборвалась. Прошей снова или верни копию.</b>':''):'Копии ещё нет. Она сохранится сама перед первой прошивкой.';$('rs').disabled=b||!k.len;$('bd').disabled=b||!k.len;\n"
   "$('ws').innerHTML=w.on?'<b class=\"g\">Подключена к '+esc(w.ssid)+'</b>, '+w.rssi+' дБм<br>Адрес в этой сети: <b>http://'+w.ip+'</b> или <b>http://dso.local</b>':'<span class=\"y\">ESP не в домашней сети</span>';\n"
   "let h=w.nets.map((n,i)=>'<div class=\"t\"><span>'+esc(n)+'</span><button onclick=\"wdel('+i+')\">×</button></div>').join('');if(h!=wt)$('wl').innerHTML=wt=h;\n"
   "$('wa').innerHTML=w.add==1?'Подключаюсь. Страница может на несколько секунд пропасть.':w.add==3?'<b class=\"r\">Не подключилась. Проверь пароль и что сеть 2,4 ГГц.</b>':w.add==2?'<b class=\"g\">Сеть сохранена</b>':'';\n"
   "let g=S.gesp;$('ge').innerHTML='Стоит '+S.esp.ver+', сборка '+esc(S.esp.date)+(g.md5?'<br>На GitHub '+esc(g.ver)+', '+esc(g.date)+'<br>'+(g.md5==S.esp.md5?'<b class=\"g\">Стоит последняя сборка</b>':'<b class=\"y\">Есть новая сборка</b>'):'')+(S.part?'':'<br><b class=\"y\">Разметка памяти старая, места под новые функции мало. Прошей один раз по USB из папки, где рядом лежит partitions.csv.</b>');\n"
-  "['con','dso','fl','ve','cd','er','ep','ul','ck','ot'].forEach(i=>$(i).disabled=!!b);document.querySelectorAll('[data-j]').forEach(x=>x.disabled=!!b);if(!w.on)$('dso').disabled=$('ck').disabled=$('ot').disabled=true;\n"
+  "['con','dl','fl','ve','cd','er','ep','ul','ck','ot'].forEach(i=>$(i).disabled=!!b);document.querySelectorAll('[data-j]').forEach(x=>x.disabled=!!b);if(!w.on)$('dl').disabled=$('ck').disabled=$('ot').disabled=true;\n"
   "if(!S.store)$('bk').innerHTML='<b class=\"r\">В ESP нет места под файлы. Прошей её по USB из папки, где лежит partitions.csv.</b>'}\n"
   "async function poll(){if(lock)return;lock=1;try{let a=new AbortController(),t=setTimeout(()=>a.abort(),4000);S=await(await fetch('/s',{signal:a.signal})).json();clearTimeout(t);if(build&&build!=S.esp.md5){location.reload();return}build=S.esp.md5;fail=0;$('net').style.display='none';draw();if(!S.busy&&tab=='b'){if(live)await dump();if(V.length)await watch()}if(scan&&tab=='c')await nets(0)}catch(e){if(++fail>2){$('net').style.display='block';$('net').textContent='Нет связи с ESP. Проверь, что ты в сети DSO-ESP или в домашней сети вместе с ней.'}}lock=0}\n"
   "setInterval(poll,700);poll();\n"
@@ -817,12 +851,14 @@ static esp_err_t h_stat(httpd_req_t *r)
   json(r);
   SEND("{\"busy\":%u,\"pct\":%u,\"step\":\"%s\",\"res\":%u,\"msg\":\"%s\",\"up\":%u,\"heap\":%u,\"dirty\":%u,\"store\":%d,\"part\":%d,",
        busy, pct, js(step_, a, sizeof a), result, js(msg_, b, sizeof b), U(millis() / 1000), U(ESP.getFreeHeap()), prefs.getBool("dirty", false), sp != NULL, esp_ota_get_running_partition()->size >= 0x1C0000);
-  SEND("\"chip\":{\"ok\":%u,\"id\":%u,\"dev\":%u,\"rev\":%u,\"kb\":%u,\"page\":%u,\"rdp\":%u,\"wrp\":%u,\"halt\":%u,\"swap\":%u,\"khz\":%u,\"same\":%u,\"uid\":\"%08X%08X%08X\"},",
-       chip.ok, U(chip.id), chip.dev, chip.rev, chip.kb, chip.page, chip.rdp, U(chip.wrp), chip.halted, chip.swapped, U(chip.khz), chip.same, U(chip.uid[2]), U(chip.uid[1]), U(chip.uid[0]));
+  SEND("\"chip\":{\"ok\":%u,\"id\":%u,\"dev\":%u,\"rev\":%u,\"kb\":%u,\"page\":%u,\"rdp\":%u,\"wrp\":%u,\"halt\":%u,\"swap\":%u,\"khz\":%u,\"same\":%u,\"ver\":\"%s\",\"uid\":\"%08X%08X%08X\"},",
+       chip.ok, U(chip.id), chip.dev, chip.rev, chip.kb, chip.page, chip.rdp, U(chip.wrp), chip.halted, chip.swapped, U(chip.khz), chip.same, js(chip.ver, a, sizeof a), U(chip.uid[2]), U(chip.uid[1]), U(chip.uid[0]));
   SEND("\"slot\":[");
   for (int i = 0; i < S_N; i++) SEND("%s{\"len\":%u,\"addr\":%u,\"when\":%u,\"name\":\"%s\",\"md5\":\"%s\"}", i ? "," : "", U(slots[i].len), U(slots[i].addr), U(slots[i].when), js(slots[i].name, a, sizeof a), slots[i].md5);
-  SEND("],\"esp\":{\"ver\":\"" FW_VER "\",\"date\":\"" __DATE__ " " __TIME__ "\",\"md5\":\"%s\"},\"gesp\":{\"ver\":\"%s\",\"md5\":\"%s\",\"date\":\"%s\"},\"gdso\":{\"ver\":\"%s\",\"md5\":\"%s\",\"date\":\"%s\"},",
-       myMd5, js(ghEsp.ver, a, 80), ghEsp.size ? ghEsp.md5 : "", js(ghEsp.date, b, 80), js(ghDso.ver, a + 100, 80), ghDso.size ? ghDso.md5 : "", js(ghDso.date, b + 100, 80));
+  SEND("],\"esp\":{\"ver\":\"" FW_VER "\",\"date\":\"" __DATE__ " " __TIME__ "\",\"md5\":\"%s\"},\"gesp\":{\"ver\":\"%s\",\"md5\":\"%s\",\"date\":\"%s\"},\"fw\":[",
+       myMd5, js(ghEsp.ver, a, 80), ghEsp.size ? ghEsp.md5 : "", js(ghEsp.date, b, 80));
+  for (int i = 0; i < nfw; i++) { char d[40], v[40]; SEND("%s{\"v\":\"%s\",\"md5\":\"%s\",\"d\":\"%s\",\"kb\":%u,\"t\":\"%s\"}", i ? "," : "", js(fw[i].ver, v, sizeof v), fw[i].md5, js(fw[i].date, d, sizeof d), U((fw[i].size + 1023) / 1024), js(fw[i].about, a, sizeof a)); }
+  SEND("],");
   bool on = WiFi.status() == WL_CONNECTED;
   SEND("\"wifi\":{\"on\":%d,\"ssid\":\"%s\",\"ip\":\"%s\",\"rssi\":%d,\"add\":%u,\"nets\":[", on, on ? js(WiFi.SSID().c_str(), a, sizeof a) : "", on ? WiFi.localIP().toString().c_str() : "", on ? (int)WiFi.RSSI() : 0, addSt);
   for (int i = 0; i < nnet; i++) SEND("%s\"%s\"", i ? "," : "", js(ns_[i], a, sizeof a));
@@ -870,8 +906,9 @@ static esp_err_t h_do(httpd_req_t *r)
   uint32_t t = num(r, "t", 0);
   if (t > 1700000000 && time(NULL) < 1700000000) { struct timeval v; v.tv_sec = t; v.tv_usec = 0; settimeofday(&v, NULL); }
   uint32_t j = num(r, "j", 0);
-  if (j < J_CONNECT || j > J_OTA) return text(r, "ok");
+  if (j < J_CONNECT || j > J_LIST) return text(r, "ok");
   if (busy) return text(r, "Уже идёт работа, подожди");
+  if (j == J_DSO && !query(r, "m", pickMd5, sizeof pickMd5)) return text(r, "Выбери прошивку");
   if (j == J_ERASE) { eraseFrom = num(r, "a", 0); eraseTo = num(r, "b", 0); }
   return text(r, start(j) ? "ok" : "Уже идёт работа, подожди");
 }
