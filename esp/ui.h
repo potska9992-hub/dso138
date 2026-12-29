@@ -70,7 +70,15 @@ static void m_row(int i, int top, int cur, int n, name_t f)
   u_fill(4, y - 1, 304, 1, bg); u_fill(4, y, 4, 16, bg); u_fill(4, y + 16, 304, 1, bg);
   u_text(8, y, t, bg ? CL_BLACK : CL_WHITE, bg, 37, 37); u_fill(304, y, 4, 16, bg);
 }
-static int menu(const char *title, int n, name_t f, int *at, bool back = true)
+static bool u_held(void)                       /* OK нажали: 1 держат секунду, 0 отпустили раньше */
+{
+  for (;;) {
+    int k = u_key(20); if (k == K_LOST || k == K_REDRAW) return false;
+    if (k == (KEY_OK | EV_LONG << 8)) return true;
+    if (k == K_NONE && !(M.keys & KEY_OK)) return false;
+  }
+}
+static int menu(const char *title, int n, name_t f, int *at, bool back = true, bool *del = NULL)      /* del: в списке можно удалять, держа OK */
 {
   int cur = *at, top = 0; bool all = true;
   uint32_t t = 0;
@@ -79,7 +87,7 @@ static int menu(const char *title, int n, name_t f, int *at, bool back = true)
     int o = top;
     if (cur < top) top = cur; if (cur >= top + ROWS) top = cur - ROWS + 1;
     if (o != top) for (int i = top; i < top + ROWS; i++) m_row(i, top, cur, n, f);
-    if (all) { u_clear(title, back ? MOVE : "+ - выбор   OK войти"); for (int i = top; i < top + ROWS && i < n; i++) m_row(i, top, cur, n, f); if (!n) u_text(8, 60, "Пусто", CL_GRAY, 0, 0, 20); if (mExtra) mExtra(true); all = false; }
+    if (all) { u_clear(title, del ? n ? "OK войти, держать: удалить  SEL назад" : "SEL назад" : back ? MOVE : "+ - выбор   OK войти"); for (int i = top; i < top + ROWS && i < n; i++) m_row(i, top, cur, n, f); if (!n) u_text(8, 60, "Пусто", CL_GRAY, 0, 0, 20); if (mExtra) mExtra(true); all = false; }
     else if (mExtra) mExtra(false);
     if (n > ROWS) { int h = 188 * ROWS / n, y = 28 + (188 - h) * top / (n - ROWS); u_fill(312, 28, 4, y - 28, CL_DARK); u_fill(312, y, 4, h, CL_WHITE); u_fill(312, y + h, 4, 216 - y - h, CL_DARK); }
     int k = u_key(200);
@@ -90,7 +98,7 @@ static int menu(const char *title, int n, name_t f, int *at, bool back = true)
     if (ISR_(k, KEY_INC) && n) cur = cur ? cur - 1 : k >> 8 ? 0 : n - 1;
     if (ISR_(k, KEY_DEC) && n) cur = cur + 1 < n ? cur + 1 : k >> 8 ? cur : 0;
     if (w != cur && cur >= top && cur < top + ROWS) { m_row(w, top, cur, n, f); m_row(cur, top, cur, n, f); }
-    if (ISK(k, KEY_OK) && n) { *at = cur; return cur; }
+    if (ISK(k, KEY_OK) && n) { if (del) *del = u_held(); *at = cur; return cur; }
     if (ISK(k, KEY_SEL) && back) { *at = cur; return -1; }
   }
 }

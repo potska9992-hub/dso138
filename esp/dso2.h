@@ -138,14 +138,20 @@ static int recs(void)
   for (;;) {
     int e;
     if (load) { e = run_test(TJ_LIST, true); if (e) return e; if (T.ok != 1) return 0; load = false; }
-    int r = menu("Просмотр", nrl, n_rec, &at);
+    bool del = false; int r = menu("Просмотр", nrl, n_rec, &at, true, &del);
     if (r < 0) return r == -2 ? r : 0;
     openNo = rl[r].no;
-    e = run_test(TJ_OPEN, true); if (e) return e;
-    if (T.ok != 1) continue;
-    e = viewer(); if (e == -2) return e;
+    char d[30], c[20], t[80]; time_t q = rl[r].t0; struct tm h; localtime_r(&q, &h); dur_s(rec_ms((uint64_t)rl[r].n * CH, recDiv[rl[r].mode]), c, sizeof c);
+    if (q) strftime(d, sizeof d, "%d.%m %H:%M", &h); else snprintf(d, sizeof d, "запись %04d", openNo);
+    snprintf(t, sizeof t, "Удалить %s, %s?", d, c);
+    if (del) e = 1;
+    else {
+      e = run_test(TJ_OPEN, true); if (e) return e;
+      if (T.ok != 1) continue;
+      e = viewer(); if (e == -2) return e;
+    }
     if (e == 1) {
-      int a = 0; char t[40]; snprintf(t, sizeof t, "Удалить запись %04d?", openNo);
+      int a = 0;
       e = menu(t, 2, n_del, &a); if (e == -2) return e;
       if (e == 1) { snprintf(delName, sizeof delName, "REC%04d.DSO", openNo); e = run_test(TJ_DEL, true); if (e) return e; load = true; }
     }
