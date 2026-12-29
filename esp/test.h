@@ -682,6 +682,7 @@ static bool job_new(void)
   return ok;
 }
 #include "rec.h"
+static void au_save(void) { prefs.putInt("ak", aKind); prefs.putInt("ap", aPau); prefs.putInt("at", aTmo); prefs.putInt("ah", aHi); prefs.putInt("al", aLo); }
 static void tst_loop(void *)
 {
   for (;;) {
@@ -712,6 +713,7 @@ static void tst_loop(void *)
     rep_save();
     fresh = resume = false; KEEP.magic = 0; tpre[0] = 0; if (wifiBack) { wifiBack = false; wifiWant = true; }
     T.ok = T.stop ? 3 : ok ? 1 : 2;
+    if (auDirty) { auDirty = false; au_save(); }       /* во время записи память программ трогать нельзя: замеры потеряются */
     T.run = 0;
   }
 }

@@ -6,6 +6,8 @@
 #define VW 300
 #define VH 138
 enum { VM_PAN, VM_ZOOM, VM_CUR, VM_MARK, VM_VOLT, VM_FILT, VM_N };
+typedef struct { uint32_t id, set; int32_t tb, stb, div, top; int64_t p, sp, cur[2]; uint8_t sv, curs, act, flt, fv, man, rs[2]; } vp_t;   /* где стояли в записи */
+#define VPN 8                                  /* помним 8 последних просмотренных записей */
 static struct view_t {                         /* память берётся только на время просмотра */
   int64_t N, p, span;                         /* всего байт; левый край и ширина окна */
   int mid;                                    /* середина того, что видно, мВ */
@@ -22,6 +24,8 @@ static struct view_t {                         /* память берётся т
   uint32_t kC, kG; bool bad;                  /* какой кусок в rb, какие пары в rL; карта не читается */
   int fx, fw;                                 /* рамка внизу */
   uint8_t strip[VW * 2];                      /* вся запись внизу */
+  bool sv; int stb; int64_t sp;               /* место, куда вернуться с экрана «вся запись» */
+  vp_t vp[VPN];
 } *pV;
 #define V (*pV)
 /* ---------- чтение ---------- */
@@ -289,7 +293,7 @@ static void v_top(void)
 static void v_tabs(void)
 {
   static const char *const t[VM_N] = { "Сдвиг", "Масшт", "Курсор", "Метки", "Вольты", "Фильтр" }; static const int16_t x[VM_N] = { 4, 52, 100, 156, 204, 260 };
-  static const char *const f[VM_N] = { "+ - листать  SEL режим  OK меню", "+ ближе  - дальше  OK вся запись", "", "+ вперёд  - назад  OK меню", "", "" };
+  static const char *const f[VM_N] = { "+ - листать  SEL режим  OK меню", "", "", "+ вперёд  - назад  OK меню", "", "" };
   char b[100], a[20];
   for (int i = 0; i < VM_N; i++) {
     bool on = i == V.mode, no = i == VM_FILT && !f_can(); int w = u8len(t[i]) * 8 + 4, fg = no ? CL_GRAY : on ? CL_BLACK : i == VM_FILT && f_on() ? CL_YELLOW : CL_WHITE, bg = on && !no ? CL_YELLOW : CL_DARK;
@@ -304,6 +308,7 @@ static void v_tabs(void)
     }
     u_foot(b); return;
   }
+  if (V.mode == VM_ZOOM) { u_foot(V.tb >= 0 ? "+ ближе  - дальше  OK вся запись" : V.sv ? "OK назад на место  держать: забыть" : "+ ближе"); return; }
   u_foot(V.mode == VM_CUR ? (V.act ? "+ - двигать B   OK взять A" : "+ - двигать A   OK взять B")
        : V.mode == VM_VOLT ? (V.hgt ? "+ выше  - ниже   OK вольты" : V.man ? "+ - вольты  OK высота, держать: авто" : "Сейчас авто.  + - выбрать вольты") : f[V.mode]);
 }
@@ -329,6 +334,28 @@ static void v_tb(int i, int64_t mid, int part) /* mid остаётся на ме
   V.tb = i; V.span = tb_span(i); v_set(mid - V.span * part / VW);
 }
 static void v_whole(void) { V.tb = -1; V.span = V.N; V.p = 0; }
+static void v_all(void) { if (V.tb >= 0) { V.sv = true; V.stb = V.tb; V.sp = V.p; } v_whole(); }      /* вся запись, место запомнить */
+static void v_at(int tb, int64_t p) { if (tb < tb_min() || tb >= tb_all()) { v_whole(); return; } V.tb = tb; V.span = tb_span(tb); v_set(p); }
+/* место в записи остаётся и после выхода, и после выключения */
+static bool vp_our(const vp_t *a) { return a->set && a->id == R.h.id; }
+static void vp_load(void)
+{
+  if (prefs.getBytes("vp", V.vp, sizeof V.vp) != sizeof V.vp) memset(V.vp, 0, sizeof V.vp);
+  for (int i = 0; i < VPN; i++) if (vp_our(&V.vp[i])) {
+    const vp_t *a = &V.vp[i]; v_at(a->tb, a->p); V.sv = a->sv; V.stb = a->stb; V.sp = a->sp;
+    V.curs = a->curs; V.act = a->act & 1; V.cur[0] = a->cur[0]; V.cur[1] = a->cur[1]; V.flt = a->flt > 6 ? 0 : a->flt; V.fv = a->fv > 2 ? 2 : a->fv;
+    if (a->div >= 10) { V.man = a->man; V.div = a->div; V.top = a->top; }
+    return;
+  }
+}
+static void vp_save(bool curs)       /* наша запись всегда первая, самая старая уходит */
+{
+  int i = 0; while (i < VPN - 1 && !vp_our(&V.vp[i])) i++;
+  memmove(V.vp + 1, V.vp, i * sizeof(vp_t)); vp_t *a = V.vp; memset(a, 0, sizeof *a);
+  a->id = R.h.id; a->set = 1; a->tb = V.tb; a->p = V.p; a->sv = V.sv; a->stb = V.stb; a->sp = V.sp;
+  a->curs = curs; a->act = V.act; a->cur[0] = V.cur[0]; a->cur[1] = V.cur[1]; a->flt = V.flt; a->fv = V.fv; a->man = V.man; a->div = V.div; a->top = V.top;
+  prefs.putBytes("vp", V.vp, sizeof V.vp);
+}
 static void v_mark(int i)                      /* метка на 2/5 экрана: видно, что было до неё */
 {
   V.mk = i; int64_t m = R.m[i] & ~1u; int t = 17;                       /* 0.5 с на деление */
@@ -355,9 +382,11 @@ static const char *n_vmenu(int i, char *, int) { static const char *t[4] = { "Н
 static int viewer_(void)                       /* 0 выход, 1 удалить, -2 связь пропала */
 {
   enum { ALL = 1, WAVE = 2, TOP = 4, CUR = 8, TABS = 16 }; int w = ALL, rp_ = 0; char t[60];
-  memset(&V, 0, sizeof V); V.N = (int64_t)R.h.n * CH; V.kC = V.kG = 0xFFFFFFFF; V.mk = -1; V.mode = VM_ZOOM; V.fv = 2; v_whole();
+  memset(&V, 0, sizeof V); V.N = (int64_t)R.h.n * CH; V.kC = V.kG = 0xFFFFFFFF; V.mk = -1; V.mode = VM_ZOOM; V.fv = 2; v_whole(); vp_load();
+  bool wc = V.curs; int zf = -1;
   bool can = f_can();
   for (;;) {
+    int z = V.tb < 0 ? V.sv ? 2 : 1 : 0; if (z != zf) { zf = z; if (V.mode == VM_ZOOM) w |= TABS; }
     if (w & WAVE && can != f_can()) { can = !can; w |= TABS; }
     if (w & ALL) { u_fill(0, 0, 320, 240, 0); w = ALL | WAVE | TOP | TABS; }
     if (w & WAVE) { v_wave(); if (V.bad) { snprintf(t, sizeof t, "Карта не читается"); u_text(90, 84, t, CL_RED, 0, 0, 20); } if (V.curs) v_curs(); }
@@ -367,12 +396,12 @@ static int viewer_(void)                       /* 0 выход, 1 удалить
     if (w & TABS) v_tabs();
     w = 0;
     int k = u_key(200);
-    if (k == K_LOST) return -2;
+    if (k == K_LOST) { vp_save(V.curs); return -2; }
     if (k == K_REDRAW) { w = ALL; continue; }
-    if (k == (KEY_SEL | EV_LONG << 8)) return 0;
+    if (k == (KEY_SEL | EV_LONG << 8)) { vp_save(wc); return 0; }      /* само нажатие уже переключило вкладку, курсоры могли открыться зря */
     int d = ISR_(k, KEY_INC) ? 1 : ISR_(k, KEY_DEC) ? -1 : 0; rp_ = d && k >> 8 ? rp_ + 1 : 0;
     if (ISK(k, KEY_SEL)) {
-      V.mode = (V.mode + 1) % VM_N; w = TABS | TOP; V.hgt = false;
+      wc = V.curs; V.mode = (V.mode + 1) % VM_N; w = TABS | TOP; V.hgt = false;
       if (V.mode == VM_CUR) { for (int i = 0; i < 2; i++) if (c_x(i) < 0 || !V.curs) V.cur[i] = V.p + V.span * (i + 1) / 3; V.curs = true; w |= WAVE; }
       else if (V.curs && V.mode == VM_MARK) { V.curs = false; w |= WAVE; }
       if (V.mode == VM_MARK) { V.mk = -1; }
@@ -380,7 +409,8 @@ static int viewer_(void)                       /* 0 выход, 1 удалить
     }
     bool ok = ISK(k, KEY_OK);
     if (V.mode == VM_ZOOM) {
-      if (ok) { v_whole(); w = WAVE | TOP; }
+      if (k == (KEY_OK | EV_LONG << 8)) { V.sv = false; v_whole(); w = WAVE | TOP; }      /* забыть место */
+      else if (ok) { if (V.tb >= 0) v_all(); else if (V.sv) v_at(V.stb, V.sp); else continue; w = WAVE | TOP; }
       if (d) { int64_t m = V.p + V.span / 2; int o = V.tb; if (V.tb < 0) { if (d > 0) v_tb(tb_all() - 1, m, VW / 2); } else v_tb(V.tb - d, m, VW / 2); if (o != V.tb) w = WAVE | TOP; }
     } else if (V.mode == VM_CUR) {
       if (ok) { V.act ^= 1; v_curs_off(); v_curs(); w = CUR | TABS; }
@@ -411,7 +441,7 @@ static int viewer_(void)                       /* 0 выход, 1 удалить
       }
       if (ok) {
         int a = 0; snprintf(t, sizeof t, "Запись %04u", UU(R.h.no)); int r = menu(t, 4, n_vmenu, &a);
-        if (r == -2) return r; if (r == 3) return 1; if (r == 1) v_whole();
+        if (r == -2) { vp_save(V.curs); return r; } if (r == 3) { vp_save(V.curs); return 1; } if (r == 1) v_all();
         if (r == 2) { static char q[500]; v_info_scr(q, sizeof q); if (say_screen(t, q, CL_WHITE) == -2) return -2; }
         w = ALL;
       }

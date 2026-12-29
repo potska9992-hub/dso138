@@ -161,6 +161,8 @@ static bool mark_add(uint32_t pos, bool self)   /* зовут из двух за
 static void marks_sort(uint32_t *m, uint32_t n) { for (uint32_t i = 1; i < n; i++) { uint32_t v = m[i], j = i; for (; j && m[j - 1] > v; j--) m[j] = m[j - 1]; m[j] = v; } }
 /* ---------- метки сами: проверяется каждый замер ---------- */
 static struct { uint8_t kind; int th, tl; bool in, live; int8_t side; uint8_t ne; uint32_t hold, pause, tmo, last, info; } E;
+static volatile bool auNew;                    /* уровень или вид поменяли во время записи */
+static bool auDirty;                           /* запомнить их, когда запись закончится */
 static void au_level(uint32_t info)           /* уровни в единицах замера */
 {
   E.info = info;
@@ -169,13 +171,17 @@ static void au_level(uint32_t info)           /* уровни в единица�
 }
 static void au_begin(void)
 {
-  memset(&E, 0, sizeof E); E.kind = aKind; E.in = true; R.na = 0;
+  memset(&E, 0, sizeof E); E.kind = aKind; E.in = true; R.na = 0; auNew = false;
   uint32_t bps = rec_bps(R.h.mode); E.pause = (uint64_t)bps * auPau[aPau] / 1000; E.tmo = (uint64_t)bps * auTmo[aTmo] / 1000;
   au_level(R.h.info);
 }
 static void au_feed(uint32_t pos, const uint8_t *o, const volatile uint32_t *w)   /* 128 пар по 64 байта */
 {
   uint32_t info = R.nch ? R.chi[R.nch - 1] : R.h.info;
+  if (auNew) {                                 /* линию двигают: ещё секунду метки сами не ставятся */
+    auNew = false; E.kind = aKind; au_level(info); E.in = true; E.live = false; E.ne = 0; E.side = 0; E.hold = pos + rec_bps(R.h.mode);
+    if (!E.kind) return;
+  }
   if (info != E.info) { au_level(info); E.in = true; E.live = false; E.ne = 0; E.hold = pos + rec_bps(R.h.mode) / 2; }   /* переключили вольты: щелчок не событие */
   for (int i = 0; i < 128; i++, o += 2, pos += 64) {
     int lo = o[0], hi = o[1];
@@ -219,7 +225,7 @@ static bool ov_chunk(const uint8_t *src, uint8_t miss)
     }
     oL2[(g * 2 + j) * 2] = L; oL2[(g * 2 + j) * 2 + 1] = H; tab_push(L, H);
   }
-  if (E.kind) au_feed(oD * CH, oT + 256 + k * 256, (const volatile uint32_t *)src);
+  if (E.kind || auNew) au_feed(oD * CH, oT + 256 + k * 256, (const volatile uint32_t *)src);
   oD++;
   bool ok = true;
   if (oD % SBD == 0) ok = ov_tail(oD / SBD - 1);

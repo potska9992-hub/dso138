@@ -28,8 +28,19 @@ static void u_level(uint32_t info, const most2_t *x)
   uint32_t a = aKind && aKind != AK_LO ? lv_yy(aHi, info, x) : 0xFFFF, b = aKind == AK_LO || aKind == AK_OUT ? lv_yy(aLo, info, x) : 0xFFFF;
   uint32_t *p = u_get(2); p[0] = OP_LVL | 2 << 8; p[1] = a | b << 16;
 }
+static const char *const akName[5] = { "выключено", "выше уровня", "ниже уровня", "вне пределов", "сигнал пропал" };
+static const char *lvl_s(int mv, char *b, int n) { int a = abs(mv); if (a < 1000) return vstr(mv, b, n); snprintf(b, n, "%s%d.%02d В", mv < 0 ? "-" : "", a / 1000, a % 1000 / 10); return b; }
+static void au_fix(bool hi) { if (aKind == AK_OUT && aHi <= aLo) { if (hi) aLo = aHi - 10; else aHi = aLo + 10; } }   /* верх всегда выше низа */
+static void lv_move(bool low, int d, int rp, uint32_t info, const most2_t *x)     /* сдвинуть линию уровня */
+{
+  int *v = low ? &aLo : &aHi, st = 825 * (int)vs2[k_vs(info)] * 2 / 2048; if (st < 1) st = 1;      /* шаг: одна строка экрана */
+  if (lv_yy(*v, info, x) == 0xFFFF) *v = pt_mv((*v > pt_mv(-x->vpos, info) ? 90 : -90) - x->vpos, info);      /* линия была за экраном: поставить у края */
+  else *v += d * st * (rp > 4 ? 4 : 1); if (*v > 50000) *v = 50000; if (*v < -50000) *v = -50000;
+  au_fix(!low);
+}
 static int live_screen(void)
 {
+  int foc = 0, rp_ = 0; bool pend = false; uint32_t pp = 0, pt = 0;      /* + и - меняют: 0 развёртку, 1 уровень или верх, 2 низ; ручная метка ждёт, не держат ли OK */
   bool all = true, stop = false; uint32_t t = 0, lm = 0, info = R.h.info, lv = 0; most2_t x; char a[40], b[80], c[40];
   memset(&x, 0, sizeof x); uGap = 15;
   int ret = 0;
@@ -37,7 +48,7 @@ static int live_screen(void)
     if (all) {
       all = false; t = lm = 0; lv = 0;
       u_fill(0, 0, 320, 22, CL_RED); u_text(8, 3, "ИДЁТ ЗАПИСЬ", CL_WHITE, CL_RED, 0, 20);
-      u_fill(0, 22, 320, 218, 0); u_foot(stop ? "Останавливаю" : "OK метка  + - развёртка  SEL 1 с: стоп");
+      u_fill(0, 22, 320, 218, 0); u_foot(stop ? "Останавливаю" : foc ? aKind ? "+ - уровень  держать OK: вид меток" : "Держать OK: включить метки" : "OK метка  SEL уровень, держать: стоп");
       u_live(1);
     }
     if (!t || millis() - t >= 500) {
@@ -52,7 +63,14 @@ static int live_screen(void)
       vstr(pt_mv(x.lmin, info), a, sizeof a); vstr(pt_mv(x.lmax, info), c, sizeof c);
       snprintf(b, sizeof b, "Мин %s  Макс %s", a, c);
       u_text(8, 160, lvT[lvTb], CL_CYAN, 0, 8, 8); u_text(80, 160, b, CL_WHITE, 0, 29, 29);
-      snprintf(b, sizeof b, "Осталось %s", tstr(e > s ? e - s : 0, a, sizeof a)); u_text(8, 178, b, CL_WHITE, 0, 38, 38);
+      if (!foc) { snprintf(b, sizeof b, "Осталось %s", tstr(e > s ? e - s : 0, a, sizeof a)); u_text(8, 178, b, CL_WHITE, 0, 38, 38); }
+      else {
+        bool low = aKind == AK_LO || foc == 2, off = aKind && lv_yy(low ? aLo : aHi, info, &x) == 0xFFFF;
+        if (!aKind) snprintf(b, sizeof b, "Метки сами: выключено");
+        else if (aKind == AK_OUT) snprintf(b, sizeof b, "Вне: %s %s  %s %s%s", low ? " верх" : ">верх", lvl_s(aHi, a, sizeof a), low ? ">низ" : " низ", lvl_s(aLo, c, sizeof c), off ? " за экр." : "");
+        else snprintf(b, sizeof b, "%s %s%s", aKind == AK_HI ? "Выше" : aKind == AK_LO ? "Ниже" : "Пропал, середина", lvl_s(low ? aLo : aHi, a, sizeof a), off ? "  за экраном" : "");
+        u_text(8, 178, b, !aKind ? CL_GRAY : low ? CL_RED : CL_YELLOW, 0, 38, 38);
+      }
       if (lo) snprintf(b, sizeof b, "Потеряно %u мс", UU(rec_ms((uint64_t)lo * FR_DATA, R.h.div2))); else snprintf(b, sizeof b, "Потеряно 0");
       u_text(8, 196, b, lo ? CL_RED : CL_GREEN, 0, 16, 16);
       if (E.kind) snprintf(b, sizeof b, "Меток %u, сами %u", UU(R.nm - R.na), UU(R.na)); else snprintf(b, sizeof b, "Меток %u", UU(R.nm));
@@ -63,11 +81,27 @@ static int live_screen(void)
     if (k == K_LOST) { ret = -2; break; }
     if (k == K_REDRAW) { all = true; continue; }
     if (stop) continue;
-    if (ISK(k, KEY_OK) && mark_add(X.next * FR_DATA, false)) { u_fill(0, 216, 320, 2, CL_ORANGE); lm = millis(); t = 0; }
-    if (ISK(k, KEY_INC) && lvTb + 1 < LV_NTB) { lvTb++; u_live(1); t = 0; }
-    if (ISK(k, KEY_DEC) && lvTb) { lvTb--; u_live(1); t = 0; }
-    if (k == (KEY_SEL | EV_LONG << 8)) { stop = true; R.stop = 1; u_foot("Останавливаю"); }
+    bool kind = foc && k == (KEY_OK | EV_LONG << 8);
+    if (kind) pend = false;                      /* OK держали: это была не метка */
+    if (pend && k == (KEY_OK | EV_REPEAT << 8)) pt = millis();      /* ещё держат */
+    if (pend && ((k && k >> 8 == EV_PRESS) || millis() - pt > 1300)) { pend = false; mark_add(pp, false); t = 0; }
+    if (ISK(k, KEY_OK)) {
+      pp = X.next * FR_DATA; pt = millis(); u_fill(0, 216, 320, 2, CL_ORANGE); lm = pt; t = 0;
+      if (foc && rec_ms((uint64_t)(R.total - pp / CH) * CH, R.h.div2) > 3000) pend = true; else mark_add(pp, false);
+    }
+    if (kind) { aKind = (aKind + 1) % 5; if (aKind == AK_OUT && aLo >= aHi) aLo = pt_mv(x.lmin - 8, info); au_fix(true); foc = 1; }      /* низ сразу чуть ниже сигнала */
+    if (ISK(k, KEY_SEL)) { foc = !foc ? 1 : foc == 1 && aKind == AK_OUT ? 2 : 0; all = true; }
+    int d = ISR_(k, KEY_INC) ? 1 : ISR_(k, KEY_DEC) ? -1 : 0; rp_ = d && k >> 8 ? rp_ + 1 : 0;
+    if (foc && d && aKind && x.info) lv_move(aKind == AK_LO || foc == 2, d, rp_, info, &x);
+    if (kind || (foc && d && aKind)) { auDirty = true; __sync_synchronize(); auNew = true; u_level(info, &x); t = 0; }
+    if (kind) u_foot(aKind ? "+ - уровень  держать OK: вид меток" : "Держать OK: включить метки");
+    if (all) { all = false; t = 0; u_foot(foc ? aKind ? "+ - уровень  держать OK: вид меток" : "Держать OK: включить метки" : "OK метка  SEL уровень, держать: стоп"); }
+    if (!foc && ISK(k, KEY_INC) && lvTb + 1 < LV_NTB) { lvTb++; u_live(1); t = 0; }
+    if (!foc && ISK(k, KEY_DEC) && lvTb) { lvTb--; u_live(1); t = 0; }
+    if (k == (KEY_SEL | EV_LONG << 8)) {
+      if (pend) { pend = false; mark_add(pp, false); } stop = true; R.stop = 1; u_foot("Останавливаю"); }
   }
+  if (pend && R.st == 1) mark_add(pp, false);
   uGap = 6; u_live(0);
   return ret;
 }
@@ -118,7 +152,6 @@ static int recs(void)
   }
 }
 /* ---------- метки сами ---------- */
-static const char *const akName[5] = { "выключено", "выше уровня", "ниже уровня", "вне пределов", "сигнал пропал" };
 static int auN; static uint8_t auRow[5];       /* какие строки сейчас нужны: 0 вид, 1 верх, 2 низ, 3 пауза, 4 тишина, 5 живой сигнал */
 static void au_rows(void)
 {
@@ -128,7 +161,6 @@ static void au_rows(void)
   if (aKind == AK_LOST) auRow[auN++] = 4; else if (aKind) auRow[auN++] = 3;
   if (aKind) auRow[auN++] = 5;
 }
-static const char *lvl_s(int mv, char *b, int n) { int a = abs(mv); if (a < 1000) return vstr(mv, b, n); snprintf(b, n, "%s%d.%02d В", mv < 0 ? "-" : "", a / 1000, a % 1000 / 10); return b; }
 static const char *n_au(int i, char *b, int n)
 {
   char v[30];
@@ -150,8 +182,6 @@ static void x_au(bool all)
   if (!all && was == aKind) return;
   was = aKind; for (int i = 0; i < 2; i++) u_text(8, 152 + i * 18, h[aKind][i], CL_GRAY, 0, 38, 38);
 }
-static void au_save(void) { prefs.putInt("ak", aKind); prefs.putInt("ap", aPau); prefs.putInt("at", aTmo); prefs.putInt("ah", aHi); prefs.putInt("al", aLo); }
-static void au_fix(bool hi) { if (aKind == AK_OUT && aHi <= aLo) { if (hi) aLo = aHi - 10; else aHi = aLo + 10; } }   /* верх всегда выше низа */
 static int edit_mv(const char *title, int *v, bool hi)  /* уровень цифрами */
 {
   bool all = true; int rp_ = 0; char a[30];
@@ -192,10 +222,7 @@ static int au_live(void)                       /* уровень по живой
     if (ISK(k, KEY_SEL)) { if (aKind == AK_OUT) { low = !low; dirty = true; } else break; }
     int d = ISR_(k, KEY_INC) ? 1 : ISR_(k, KEY_DEC) ? -1 : 0; if (!d || !info) continue;
     rp_ = k >> 8 ? rp_ + 1 : 0;
-    int *v = low ? &aLo : &aHi, st = 825 * (int)vs2[k_vs(info)] * 2 / 2048; if (st < 1) st = 1;      /* шаг: одна строка экрана */
-    if (lv_yy(*v, info, &x) == 0xFFFF) *v = pt_mv((*v > pt_mv(-x.vpos, info) ? 90 : -90) - x.vpos, info);      /* линия была за экраном: поставить у края */
-    else *v += d * st * (rp_ > 4 ? 4 : 1); if (*v > 50000) *v = 50000; if (*v < -50000) *v = -50000;
-    au_fix(!low); dirty = true;
+    lv_move(low, d, rp_, info, &x); dirty = true;
   }
   u_live(0); u_flush(); lk_stream(0, 0, 0);
   return ret;
