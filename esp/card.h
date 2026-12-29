@@ -132,7 +132,7 @@ static esp_err_t mnt(uint32_t khz)
     memset(&b, 0, sizeof b);
     b.mosi_io_num = PIN_MOSI; b.miso_io_num = PIN_MISO; b.sclk_io_num = PIN_CLK;
     b.quadwp_io_num = -1; b.quadhd_io_num = -1; b.max_transfer_sz = 4096;
-    esp_err_t e = spi_bus_initialize(SPI2_HOST, &b, SPI_DMA_CH_AUTO);
+    esp_err_t e = spi_bus_initialize(SPI2_HOST, &b, SPI_DMA_CH1);
     if (e) return e;
     bus = true;
     sdmmc_host_t h = SDSPI_HOST_DEFAULT();
@@ -266,7 +266,7 @@ static bool fmt_do(uint32_t khz)
     memset(&b, 0, sizeof b);
     b.mosi_io_num = PIN_MOSI; b.miso_io_num = PIN_MISO; b.sclk_io_num = PIN_CLK;
     b.quadwp_io_num = -1; b.quadhd_io_num = -1; b.max_transfer_sz = 4096;
-    if (spi_bus_initialize(SPI2_HOST, &b, SPI_DMA_CH_AUTO)) { snprintf(fmt_msg, sizeof fmt_msg, "Не запустилась связь с картой"); return false; }
+    if (spi_bus_initialize(SPI2_HOST, &b, SPI_DMA_CH1)) { snprintf(fmt_msg, sizeof fmt_msg, "Не запустилась связь с картой"); return false; }
     sdspi_device_config_t d = SDSPI_DEVICE_CONFIG_DEFAULT();
     d.host_id = SPI2_HOST; d.gpio_cs = G(PIN_CS);
     sdmmc_host_t h = SDSPI_HOST_DEFAULT();

@@ -38,6 +38,7 @@
 #include "driver/sdspi_host.h"
 #include "driver/spi_common.h"
 #include "driver/spi_master.h"
+#include "soc/dport_reg.h"
 #include "soc/gpio_struct.h"
 #include "driver/gpio.h"
 #include "freertos/FreeRTOS.h"
@@ -1103,6 +1104,12 @@ void setup()
   snprintf(myMd5, sizeof myMd5, "%s", ESP.getSketchMD5().c_str());
   swdLock = xSemaphoreCreateMutex();
   setenv("TZ", "EET-2EEST,M3.5.0/3,M10.5.0/4", 1); tzset();
+#ifndef SIM
+  /* каналы DMA закреплены: 1 карта, 2 поток с DSO. Программный перезапуск старую привязку не стирает,
+     и тогда оба устройства попадали на один канал: такты шли, а данные в память не приходили */
+  DPORT_SET_PERI_REG_BITS(DPORT_SPI_DMA_CHAN_SEL_REG, 3, 0, 2);
+  DPORT_SET_PERI_REG_BITS(DPORT_SPI_DMA_CHAN_SEL_REG, 3, 0, 4);
+#endif
   pool_alloc(true);                            /* пока память не раздроблена */
   tst_init();
   xTaskCreatePinnedToCore(ui_loop, "ui", 8192, NULL, 2, NULL, 0);

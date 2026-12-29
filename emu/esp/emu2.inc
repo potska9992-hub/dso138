@@ -34,7 +34,7 @@ static int sdmmc_read_sectors(sdmmc_card_t*,void*b,size_t s,size_t n){if(DEAD)re
 extern "C"{DSTATUS disk_status(BYTE){return 0;}DSTATUS disk_initialize(BYTE){return 0;}
 DRESULT disk_read(BYTE,BYTE*b,LBA_t s,UINT n){io(b,s,n,0);return RES_OK;}DRESULT disk_write(BYTE,const BYTE*b,LBA_t s,UINT n){io((void*)b,s,n,1);return RES_OK;}
 DRESULT disk_ioctl(BYTE,BYTE c,void*p){if(c==GET_SECTOR_COUNT)*(LBA_t*)p=CAP;if(c==GET_BLOCK_SIZE)*(DWORD*)p=1;return RES_OK;}}
-enum{SPI2_HOST=1,SPI3_HOST=2,SPI_DMA_CH_AUTO=3,SPI_DEVICE_NO_DUMMY=64};
+enum{SPI2_HOST=1,SPI3_HOST=2,SPI_DMA_CH_AUTO=3,SPI_DMA_CH1=1,SPI_DMA_CH2=2,SPI_DEVICE_NO_DUMMY=64};
 typedef struct{int mosi_io_num,miso_io_num,sclk_io_num,quadwp_io_num,quadhd_io_num,max_transfer_sz;}spi_bus_config_t;
 #define SDSPI_HOST_DEFAULT() {0,0}
 typedef struct{int host_id,gpio_cs;}sdspi_device_config_t;

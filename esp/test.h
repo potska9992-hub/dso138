@@ -227,14 +227,15 @@ static bool rx_open(uint32_t hz, int phase, int mode, uint32_t total)
   if (!lk_stream(0, 0, 0)) return false;
   spi_bus_config_t b; memset(&b, 0, sizeof b);
   b.mosi_io_num = -1; b.miso_io_num = tpin[2]; b.sclk_io_num = tpin[1]; b.quadwp_io_num = -1; b.quadhd_io_num = -1; b.max_transfer_sz = 4092;
-  if (spi_bus_initialize(SPI3_HOST, &b, SPI_DMA_CH_AUTO)) return false;
+  if (spi_bus_initialize(SPI3_HOST, &b, SPI_DMA_CH2)) return false;
   X.bus = true;
   spi_device_interface_config_t d; memset(&d, 0, sizeof d);
   d.mode = phase; d.clock_speed_hz = hz; d.spics_io_num = -1; d.queue_size = 1; d.input_delay_ns = 25;
   if (spi_bus_add_device(SPI3_HOST, &d, &X.dev)) { d.input_delay_ns = 0; d.flags = SPI_DEVICE_NO_DUMMY; if (spi_bus_add_device(SPI3_HOST, &d, &X.dev)) { X.dev = NULL; return false; } }
   X.fr = (uint32_t *)heap_caps_malloc(FR_SIZE + 8, MALLOC_CAP_DMA);
   if (!X.fr) return false;
-  X.fr[0] = 0; rx_xfer(4);                    /* холостая передача ставит такт в исходное положение */
+  memset(X.fr, 0xEE, FR_SIZE + 8);            /* если в отчёте останется EE, данные не дошли до памяти */
+  rx_xfer(4);                    /* холостая передача ставит такт в исходное положение */
   X.seed = esp_random(); X.sink = total > 0; X.total = total;
   gpio_num_t r = (gpio_num_t)tpin[0];
   gpio_set_direction(r, GPIO_MODE_INPUT); gpio_set_pull_mode(r, GPIO_PULLDOWN_ONLY);
@@ -345,7 +346,7 @@ static bool mem_ready(void)
     if (card_ready()) rep_save();
     keep_set(curJob);
     esp_ota_mark_app_valid_cancel_rollback();  /* иначе перезапуск вернёт прежнюю прошивку ESP */
-    delay(400); ESP.restart();
+    umnt(); delay(400); ESP.restart();
   }
   return cN >= 5;
 }
