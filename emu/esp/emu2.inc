@@ -69,7 +69,7 @@ static void px(u16 c){if(cy<240&&cx<320)FBUF[cy][cx]=c;if(++cx>x1){cx=x0;if(++cy
 static void lcd_w(u8 d){if(!rs){cmd_=d;npp=0;hib=0;idn=0;if(d==0x2c){cx=x0;cy=y0_;}return;}if(cmd_==0x2c){if(!hib){hi=d;hib=1;}else{hib=0;px(hi<<8|d);}return;}if(npp<8)par[npp]=d;npp++;if(cmd_==0x2a&&npp==4){x0=par[0]<<8|par[1];x1=par[2]<<8|par[3];}if(cmd_==0x2b&&npp==4){y0_=par[0]<<8|par[1];y1_=par[2]<<8|par[3];}}
 static void pins(u32 b,u32 c){int r=b>>10&1;if(rdp_&&!r&&!cs)idn++;rdp_=r;cs=c>>13&1;rs=c>>14&1;int w=c>>15&1;oB=b;oC=c;if(!wrp&&w&&!cs)lcd_w(b);wrp=w;}
 static int SWV[4]={0,0x600,0x600,0xA00};static uint64_t adn,sk;static u32 af,apos;static int CONST=-1;
-static int sigv(uint64_t k){if(CONST>=0)return CONST;int64_t p=k%4000;int v=p<2000?700+p*3/4:2200-(p-2000)*3/4;if(k/857143%5==4)v=2048+(v-1450)/8;if((k/3000000)&&k%3000000<40)v=3900;return v;}
+static int sigv(uint64_t k){if(CONST>=0)return CONST;int64_t p=k%4000;int v=p<2000?700+p*3/4:2200-(p-2000)*3/4;if(k/857143%5==4)v=2048+(v-1450)/8;if(getenv("NOISE")){static int ns=atoi(getenv("NOISE"));v+=(int)((uint32_t)(k*2654435761u)>>20)%(2*ns)-ns;}if((k/3000000)&&k%3000000<40)v=3900;return v;}
 static int pal(int i){u32 m=REG(0x40010800)>>(i*4)&15;return (m&3)&&!(m&8)?oA>>i&1:i==5&&DIR_[18]?lv[18]&1:i==6?1:0;}   /* PA4..6 */
 static int WIR[3]={5,8,9},MAXHZ=99000000,SLIP=0; /* TP i пришла на D (8 = D18, 9 = D19) */
 static int gpio_get_level(int p){if(p==27){if(DEAD||lv[26]||SDM)return 1;return osh>>(bits?8-bits:0)&1;}for(int i=0;i<3;i++)if((WIR[i]>=8?WIR[i]+10:WIR[i])==p)return pal(4+i);return p>=5&&p<=19&&p!=13&&p!=14?0:1;}

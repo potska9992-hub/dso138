@@ -5,8 +5,8 @@
 #define VY 22
 #define VW 300
 #define VH 138
-enum { VM_PAN, VM_ZOOM, VM_CUR, VM_MARK, VM_VOLT, VM_N };
-static struct {
+enum { VM_PAN, VM_ZOOM, VM_CUR, VM_MARK, VM_VOLT, VM_FILT, VM_N };
+static struct view_t {                         /* память берётся только на время просмотра */
   int64_t N, p, span;                         /* всего байт; левый край и ширина окна */
   int mid;                                    /* середина того, что видно, мВ */
   int tb; uint8_t mode, act; bool curs;       /* tb: номер развёртки, -1 вся запись */
@@ -14,11 +14,16 @@ static struct {
   int mk;                                     /* текущая метка, -1 нет */
   uint8_t c[VW * 2];                          /* столбики: минимум, максимум; 255, 0 нет данных */
   uint8_t q[VW * 2];                          /* они же на экране */
+  uint8_t flt, fv;                            /* сила фильтра, 0 выключен; что показывать: 0 записано, 1 чистый, 2 оба */
+  bool clean;                                 /* сейчас в f лежит чистая линия */
+  uint16_t f[VW];                             /* чистая линия, замер x64; 0xFFFF нет данных */
   int div, top;                               /* мВ на деление, мВ верхнего края */
   bool man, hgt;                              /* вольты выбраны вручную; + и - двигают по высоте */
   uint32_t kC, kG; bool bad;                  /* какой кусок в rb, какие пары в rL; карта не читается */
   int fx, fw;                                 /* рамка внизу */
-} V;
+  uint8_t strip[VW * 2];                      /* вся запись внизу */
+} *pV;
+#define V (*pV)
 /* ---------- чтение ---------- */
 static const uint8_t *v_chunk(uint32_t fc)
 {
@@ -27,6 +32,7 @@ static const uint8_t *v_chunk(uint32_t fc)
 }
 static bool v_gap(uint32_t p) { for (uint32_t i = 0; i < R.h.ngap; i++) if (p - R.gp[i] < R.gl[i]) return true; return false; }
 static int v_byte(int64_t p) { if (p < 0) p = 0; if (p >= V.N) p = V.N - 1; return v_chunk(fc_data(p / CH))[p % CH]; }
+static bool v_none(int c) { return V.c[c * 2] > V.c[c * 2 + 1]; }
 static void v_p64(uint32_t i, int *L, int *H)       /* пара по 64 байта */
 {
   uint32_t d = i / 128; const uint8_t *o = v_chunk(fc_tail(d / SBD)) + 256 + d % SBD * 256 + i % 128 * 2;
@@ -93,17 +99,47 @@ static const char *pos_s(int64_t p, bool fine, char *b, int n)
   if (fine) snprintf(b, n, "%s.%03u %03u", t, UU(f / 1000), UU(f % 1000)); else snprintf(b, n, "%s.%03u", t, UU(f / 1000));
   return b;
 }
+/* ---------- фильтр: среднее за выбранное время вокруг каждой точки ----------
+   Читаются все замеры окна, поэтому он есть только там, где это мгновенно */
+static const uint16_t fltUs[7] = { 0, 10, 50, 200, 500, 1000, 5000 };
+static const uint32_t fltMax[3] = { 20, 100, 1000 };                   /* до скольких мс на клетку, по режимам записи */
+static bool f_can(void) { return v_us(V.span) <= fltMax[R.h.mode] * 10050.0; }
+static bool f_on(void) { return V.flt && V.fv && f_can(); }
+static void v_filter(void)
+{
+  V.clean = false; if (!f_on()) return;
+  int64_t w = (int64_t)(fltUs[V.flt] * 12.0 / (7 * R.h.div2)), bpc = V.span / VW; if (w < bpc) w = bpc; if (w < 1) w = 1; if (R.h.mode == 2 && w < 2) w = 2;
+  uint32_t *s0 = (uint32_t *)rL, *n0 = s0 + VW, S = 0, C_ = 0; V.kG = 0xFFFFFFFF;          /* суммы на левых краях окон */
+  auto lft = [&](int c) { int64_t a = V.p + (V.span * (2 * c + 1) / VW - w) / 2; if (R.h.mode == 2) a &= ~(int64_t)1; return a; };
+  auto rgt = [&](int c) { return lft(c) + w; };
+  int a = 0, b = 0; int64_t x = lft(0); if (x < 0) x = 0;
+  while (b < VW) {
+    while (a < VW && lft(a) <= x) { s0[a] = S; n0[a] = C_; a++; }
+    while (b < a && (rgt(b) <= x || x >= V.N)) { uint32_t n = C_ - n0[b]; V.f[b] = n && !v_none(b) ? (uint32_t)(((uint64_t)(S - s0[b]) * 64 + n / 2) / n) : 0xFFFF; b++; }
+    if (x >= V.N) { while (a < VW) { s0[a] = S; n0[a] = C_; a++; } if (b >= a) break; continue; }
+    if (b >= VW) break;
+    int64_t e = (x / FR_DATA + 1) * FR_DATA; if (a < VW && lft(a) < e) e = lft(a); if (b < a && rgt(b) < e) e = rgt(b); if (e > V.N) e = V.N; if (e <= x) e = x + 1;
+    if (!R.h.ngap || !v_gap(x)) { const uint8_t *q = v_chunk(fc_data(x / CH)) + x % CH; uint32_t t = 0; int n = e - x; for (int i = 0; i < n; i++) t += q[i]; S += t; C_ += n; }
+    x = e;
+  }
+  V.clean = true;
+}
+static int v_fmv(int c) { return pt16_mv(V.f[c] + 32 - (512 + R.h.ofs) * 16, v_info(v_pos(c))); }
 /* ---------- рисование ---------- */
 static int v_y(int mv) { int64_t y = (int64_t)(V.top - mv) * 23 / V.div; return y < 0 ? 0 : y > VH - 1 ? VH - 1 : (int)y; }
 static void v_scale(void)                      /* вольты на деление по тому, что видно: ряд 1, 2, 5 */
 {
   int lo = 1 << 30, hi = -(1 << 30);
-  for (int c = 0; c < VW; c++) if (V.c[c * 2] <= V.c[c * 2 + 1]) { uint32_t f = v_info(v_pos(c)); int a = v_mv(V.c[c * 2], f), b = v_mv(V.c[c * 2 + 1], f); if (a < lo) lo = a; if (b > hi) hi = b; }
+  bool cl = V.clean && V.fv == 1;
+  for (int c = 0; c < VW; c++) if (!v_none(c)) {
+    uint32_t f = v_info(v_pos(c)); int a, b; if (cl && V.f[c] != 0xFFFF) a = b = v_fmv(c); else { a = v_mv(V.c[c * 2], f); b = v_mv(V.c[c * 2 + 1], f); }
+    if (a < lo) lo = a; if (b > hi) hi = b;
+  }
   if (lo > hi) { lo = -1000; hi = 1000; }
   V.mid = (lo + hi) / 2;
   if (V.man) return;
   static const uint8_t m[3] = { 1, 2, 5 }; int d = 10;
-  int mn = pt_mv(16, R.h.info) / 3; if (mn < 1) mn = 1;     /* мельче шума не растягивать */
+  int mn = pt_mv(16, R.h.info) / 3; if (cl) mn /= 5; if (mn < 1) mn = 1;     /* мельче шума не растягивать */
   for (int i = 0; i < 15; i++) {
     d = m[i % 3]; for (int k = i / 3; k; k--) d *= 10;
     int top = (hi >= 0 ? (hi + d - 1) / d : -(-hi / d)) * d; if (top - hi < d / 8) top += d / 2 * 2 == d ? d : d;
@@ -117,23 +153,53 @@ static void v_send(int x, int n, int y, int h, int col, int bg, bool grid, const
   p[0] = OP_COLS | (uint32_t)(4 + (n * 2 + 3) / 4) << 8 | (uint32_t)n << 16; p[1] = x | y << 16; p[2] = h | (grid && feat ? 30 << 8 | 23 << 16 : 0); p[3] = col | (uint32_t)bg << 16;
   memcpy(p + 4, o, n * 2);
 }
-static bool v_none(int c) { return V.c[c * 2] > V.c[c * 2 + 1]; }
+/* где сигнал ушёл за край экрана: красная черта */
+static int v_out(int c)
+{
+  if (v_none(c)) return 0;
+  int a, b; if (V.clean && V.fv == 1 && V.f[c] != 0xFFFF) a = b = v_fmv(c); else { uint32_t f = v_info(v_pos(c)); a = v_mv(V.c[c * 2], f); b = v_mv(V.c[c * 2 + 1], f); }
+  return (b > V.top) | (a < V.top - 6 * V.div) << 1;
+}
+static void v_edge(int c, int n)
+{
+  for (int k = 0; k < 2; k++) for (int i = c, e; i < c + n; i = e) {
+    bool o = v_out(i) >> k & 1; for (e = i + 1; e < c + n && (v_out(e) >> k & 1) == o; e++) ;
+    if (o) u_fill(VX + i, k ? VY + VH - 2 : VY, e - i, 2, CL_RED);
+  }
+}
+/* чистая линия поверх записанного */
+static void v_over(int c, int n)
+{
+  if (!V.clean || V.fv != 2) return;
+  int py = c && V.f[c - 1] != 0xFFFF ? v_y(v_fmv(c - 1)) : -1, x0 = 0, y0 = 0, h0 = 0, w0 = 0;
+  for (int i = c; i <= c + n; i++) {
+    int y = 0, h = 0;
+    if (i < c + n && V.f[i] != 0xFFFF) { int v = v_y(v_fmv(i)), q = py < 0 ? v : py; y = v < q ? v : q; h = abs(v - q) + 1; py = v; } else py = -1;
+    if (w0 && h == h0 && y == y0) { w0++; continue; }
+    if (w0 && h0) u_fill(VX + x0, VY + y0, w0, h0, CL_YELLOW);
+    x0 = i; y0 = y; h0 = h; w0 = 1;
+  }
+}
 static void v_col(int c, int n)                /* столбики сигнала; там, где данных нет, пусто */
 {
+  int c0 = c, n0 = n;
   while (n > 0) {
     int k = 1; bool e = v_none(c); while (k < n && k < 100 && v_none(c + k) == e) k++;
     if (e) u_fill(VX + c, VY, k, VH, R.h.ngap && v_pos(c) < V.N ? CL_RED : 0);
-    else v_send(VX + c, k, VY, VH, CL_GREEN, 0, true, V.q + c * 2);
+    else v_send(VX + c, k, VY, VH, V.clean && V.fv == 2 ? CL_DGREEN : CL_GREEN, 0, true, V.q + c * 2);
     c += k; n -= k;
   }
+  v_over(c0, n0); v_edge(c0, n0);
 }
 static void v_wave(void)
 {
-  v_read(); v_scale();
+  v_read(); v_filter(); v_scale();
   int pa = -1, pb = -1;
   for (int c = 0; c < VW; c++) {
     if (v_none(c)) { pa = -1; continue; }
-    uint32_t f = v_info(v_pos(c)); int a = v_y(v_mv(V.c[c * 2 + 1], f)), b = v_y(v_mv(V.c[c * 2], f)), h = a, g = b;
+    uint32_t f = v_info(v_pos(c)); int a, b, h, g;
+    if (V.clean && V.fv == 1 && V.f[c] != 0xFFFF) a = b = v_y(v_fmv(c)); else { a = v_y(v_mv(V.c[c * 2 + 1], f)); b = v_y(v_mv(V.c[c * 2], f)); }
+    h = a; g = b;
     if (pa >= 0) { if (h > pb) h = pb; if (g < pa) g = pa; }       /* соединить с соседним */
     pa = a; pb = b; V.q[c * 2] = h; V.q[c * 2 + 1] = g;
   }
@@ -167,7 +233,7 @@ static void v_curs(void)
 static void v_curs_off(void) { for (int k = 0; k < 2; k++) { int x = c_x(k); if (x < 0) continue; int a = c_lx(x) < x ? c_lx(x) : x, n = 11; if (a < 0) a = 0; if (a + n > VW) n = VW - a; v_col(a, n); } }
 #define SY 167                                 /* полоска всей записи */
 #define SH 24
-static uint8_t vs_[VW * 2];
+#define vs_ V.strip
 static void v_strip_col(int x, int n) { if (x < 0) { n += x; x = 0; } if (x + n > VW) n = VW - x; if (n > 0) v_send(VX + x, n, SY, SH, CL_TEAL, CL_BLACK, false, vs_ + x * 2); }
 static void v_frame(bool draw)
 {
@@ -193,6 +259,7 @@ static void v_readout(void)                    /* две строки под г�
   for (int k = 0; k < 2; k++) {
     int x = c_x(k); ok[k] = x >= 0 && !v_none(x); if (!ok[k]) continue;
     int L = V.c[x * 2], H = V.c[x * 2 + 1]; uint32_t f = v_info(V.cur[k]); ap[k] = H - L > 3; mv[k] = (v_mv(L, f) + v_mv(H, f)) / 2;
+    if (V.clean && V.f[x] != 0xFFFF) { ap[k] = false; mv[k] = v_fmv(x); }        /* фильтр включён: меряем чистую линию */
   }
   double dt = v_us(V.cur[1] - V.cur[0]), hz = dt ? 1e6 / fabs(dt) : 0;
   if (!dt) snprintf(d, sizeof d, "--"); else if (hz >= 1e3) snprintf(d, sizeof d, "%.2f кГц", hz / 1e3); else snprintf(d, sizeof d, hz >= 1 ? "%.2f Гц" : "%.4f Гц", hz);
@@ -221,9 +288,22 @@ static void v_top(void)
 }
 static void v_tabs(void)
 {
-  static const char *const t[VM_N] = { "Сдвиг", "Масштаб", "Курсоры", "Метки", "Вольты" }; static const int16_t x[VM_N] = { 4, 56, 124, 192, 244 };
-  static const char *const f[VM_N] = { "+ - листать  SEL режим  OK меню", "+ ближе  - дальше  OK вся запись", "", "+ вперёд  - назад  OK меню", "" };
-  for (int i = 0; i < VM_N; i++) { bool on = i == V.mode; int w = u8len(t[i]) * 8 + 8; u_fill(x[i], 198, w, 18, on ? CL_YELLOW : CL_DARK); u_text(x[i] + 4, 199, t[i], on ? CL_BLACK : CL_WHITE, on ? CL_YELLOW : CL_DARK, 0, 8); }
+  static const char *const t[VM_N] = { "Сдвиг", "Масшт", "Курсор", "Метки", "Вольты", "Фильтр" }; static const int16_t x[VM_N] = { 4, 52, 100, 156, 204, 260 };
+  static const char *const f[VM_N] = { "+ - листать  SEL режим  OK меню", "+ ближе  - дальше  OK вся запись", "", "+ вперёд  - назад  OK меню", "", "" };
+  char b[100], a[20];
+  for (int i = 0; i < VM_N; i++) {
+    bool on = i == V.mode, no = i == VM_FILT && !f_can(); int w = u8len(t[i]) * 8 + 4, fg = no ? CL_GRAY : on ? CL_BLACK : i == VM_FILT && f_on() ? CL_YELLOW : CL_WHITE, bg = on && !no ? CL_YELLOW : CL_DARK;
+    u_fill(x[i], 198, w, 18, bg); u_text(x[i] + 2, 199, t[i], fg, bg, 0, 8); if (on && no) u_fill(x[i], 214, w, 2, CL_YELLOW);
+  }
+  if (V.mode == VM_FILT) {
+    if (!f_can()) { if (fltMax[R.h.mode] >= 1000) snprintf(b, sizeof b, "Фильтр: до %u с на клетку", UU(fltMax[R.h.mode] / 1000)); else snprintf(b, sizeof b, "Фильтр: до %u мс на клетку", UU(fltMax[R.h.mode])); }
+    else {
+      static const char *const n[3] = { "записано", "чистый", "оба" }; uint32_t u = fltUs[V.flt];
+      if (!u) snprintf(a, sizeof a, "выкл"); else if (u < 100) snprintf(a, sizeof a, "%u мкс", UU(u)); else if (u < 1000) snprintf(a, sizeof a, "0.%u мс", UU(u / 100)); else snprintf(a, sizeof a, "%u мс", UU(u / 1000));
+      snprintf(b, sizeof b, "+ - сила: %s   OK вид: %s", a, V.flt ? n[V.fv] : n[0]);
+    }
+    u_foot(b); return;
+  }
   u_foot(V.mode == VM_CUR ? (V.act ? "+ - двигать B   OK взять A" : "+ - двигать A   OK взять B")
        : V.mode == VM_VOLT ? (V.hgt ? "+ выше  - ниже   OK вольты" : V.man ? "+ - вольты  OK высота, держать: авто" : "Сейчас авто.  + - выбрать вольты") : f[V.mode]);
 }
@@ -275,8 +355,10 @@ static const char *n_vmenu(int i, char *, int) { static const char *t[4] = { "Н
 static int viewer_(void)                       /* 0 выход, 1 удалить, -2 связь пропала */
 {
   enum { ALL = 1, WAVE = 2, TOP = 4, CUR = 8, TABS = 16 }; int w = ALL, rp_ = 0; char t[60];
-  memset(&V, 0, sizeof V); V.N = (int64_t)R.h.n * CH; V.kC = V.kG = 0xFFFFFFFF; V.mk = -1; V.mode = VM_ZOOM; v_whole();
+  memset(&V, 0, sizeof V); V.N = (int64_t)R.h.n * CH; V.kC = V.kG = 0xFFFFFFFF; V.mk = -1; V.mode = VM_ZOOM; V.fv = 2; v_whole();
+  bool can = f_can();
   for (;;) {
+    if (w & WAVE && can != f_can()) { can = !can; w |= TABS; }
     if (w & ALL) { u_fill(0, 0, 320, 240, 0); w = ALL | WAVE | TOP | TABS; }
     if (w & WAVE) { v_wave(); if (V.bad) { snprintf(t, sizeof t, "Карта не читается"); u_text(90, 84, t, CL_RED, 0, 0, 20); } if (V.curs) v_curs(); }
     if (V.mode == VM_CUR) { if (w & (ALL | TABS)) { u_fill(0, SY - 6, 320, SH + 13, 0); V.fw = 0; } if (w) v_readout(); }
@@ -308,6 +390,10 @@ static int viewer_(void)                       /* 0 выход, 1 удалить
         int64_t c = V.cur[V.act] + d * st; if (c < V.p) c = V.p; if (c > V.p + V.span - 1) c = V.p + V.span - 1; if (c > V.N - 1) c = V.N - 1; V.cur[V.act] = c;
         v_curs(); w = CUR;
       }
+    } else if (V.mode == VM_FILT) {
+      if (!f_can()) continue;
+      if (ok) { if (!V.flt) { V.flt = 3; V.fv = 2; } else V.fv = V.fv == 2 ? 0 : V.fv + 1; w = WAVE | TOP | TABS; }      /* записано, чистый, оба */
+      if (d && k >> 8 == EV_PRESS) { int q = V.flt + d; if (q < 0 || q > 6) continue; if (!V.fv) V.fv = 2; V.flt = q; w = WAVE | TOP | TABS; }
     } else if (V.mode == VM_VOLT) {
       if (k == (KEY_OK | EV_LONG << 8)) { V.man = V.hgt = false; w = WAVE | TOP | TABS; }
       else if (ok && V.man) { V.hgt = !V.hgt; w = TABS; }
@@ -334,9 +420,12 @@ static int viewer_(void)                       /* 0 выход, 1 удалить
 }
 static int viewer(void)
 {
-  if (T.run || !rb_take()) return say_screen("Просмотр", "Мало памяти. Выключи Wi-Fi и повтори", CL_YELLOW);
+  if (T.run || !(pV = (struct view_t *)malloc(sizeof *pV))) return say_screen("Просмотр", "Мало памяти. Выключи Wi-Fi и повтори", CL_YELLOW);
+  if (!rb_take()) { free(pV); return say_screen("Просмотр", "Мало памяти. Выключи Wi-Fi и повтори", CL_YELLOW); }
   T.kind = TJ_OPEN; T.run = 1;                 /* карта занята просмотром */
   int r = get(R.s0 + SPC, rT, 8) ? viewer_() : 0;
-  T.run = 0; rb_give();
+  T.run = 0; rb_give(); free(pV);
   return r;
 }
+#undef V
+#undef vs_
