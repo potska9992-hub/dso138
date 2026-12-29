@@ -8,3 +8,5 @@ out/*
 stock.bin
 fw_snake/*.elf
 fw_snake/*.bin
+fw_test/*.elf
+fw_test/*.bin

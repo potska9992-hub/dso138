@@ -1,12 +1,14 @@
 /*
-  Плата ESP32 для осциллографа DSO138. Сейчас умеет: прошивать DSO по SWD, как ST-Link Utility,
-  со своей страницы, и обновлять саму себя с GitHub по кнопке.
+  Плата ESP32 для осциллографа DSO138: меню на экране DSO, тесты связи и записи, карта памяти,
+  прошивка DSO по SWD, как ST-Link Utility, и обновление самой себя с GitHub.
 
   Arduino IDE: плата "ESP32 Dev Module" или "DOIT ESP32 DEVKIT V1", остальное по умолчанию.
   Рядом с этим файлом, в той же папке esp, должен лежать partitions.csv: разметка памяти с запасом на будущее.
-  Этот файл нужен для первой прошивки по USB, дальше сборки берутся с GitHub.
+  Собирается на GitHub, ESP берёт сборку оттуда сама.
 
   DSO138, разъём J6:  DIO - D21   CLK - D22   GND - GND   (+3.3V не подключать!)
+  DSO138, точки:      TP11 - D5   TP12 - D18  TP13 - D19  (поток данных)
+  Карта: 1-D26  2-D13  3,6-GND  4-3V3  5-D14  7-D27
   Сеть DSO-ESP, пароль 88888888, страница http://192.168.4.1
 */
 #include <Arduino.h>
@@ -25,20 +27,32 @@
 #include "esp_partition.h"
 #include "esp_ota_ops.h"
 #include "esp_rom_sys.h"
+#include "esp_timer.h"
+#include "esp_random.h"
+#include "esp_heap_caps.h"
+#include "ff.h"
+#include "esp_vfs_fat.h"
+#include "diskio_impl.h"
+#include "diskio_sdmmc.h"
+#include "sdmmc_cmd.h"
+#include "driver/sdspi_host.h"
+#include "driver/spi_common.h"
+#include "driver/spi_master.h"
 #include "soc/gpio_struct.h"
 #include "driver/gpio.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 
-#define FW_VER "1.0"
+#define FW_VER "1.1"
 #define GH "https://raw.githubusercontent.com/potska9992-hub/dso138/firmware/"
 #define AP_NAME "DSO-ESP"
 #define AP_PASS "88888888"
 #define PIN_A 21          /* DIO */
 #define PIN_B 22          /* CLK */
 #define PIN_LED 2
-#define PIN_SDCS 26       /* карта памяти пока не используется, держим её невыбранной */
+#define PIN_SDCS 26
+#define PIN_BOOT 0        /* держать 3 с: включить Wi-Fi, даже если экран DSO не работает */
 
 /* ---------- типы (все до первой функции: так требует Arduino IDE) ---------- */
 #define SLOT_MAX 0x20000u /* данные до 128 КБ */
@@ -69,6 +83,7 @@ static volatile uint8_t job, busy, result, pct;   /* result: 0 нет, 1 хор�
 static char step_[120], msg_[420];
 static char myMd5[36];
 static uint32_t eraseFrom, eraseTo;
+static __thread bool quiet;                   /* задача меню и тестов: ошибки связи не показывать на странице */
 
 /* Arduino иначе сразу признаёт новую прошивку годной. Признаём сами, когда страница заработала:
    если новая сборка не запустится, загрузчик вернёт прежнюю */
@@ -81,6 +96,7 @@ static void say(int p, const char *f, ...)
 }
 static bool fail(const char *f, ...)
 {
+  if (quiet) return false;
   char t[420]; va_list a; va_start(a, f); vsnprintf(t, sizeof t, f, a); va_end(a);
   memcpy(msg_, t, sizeof t); result = 2; return false;
 }
@@ -180,7 +196,8 @@ static void pins_on(void)
 {
   P_SET(mIO | mCK); P_OUT(mIO | mCK);
 }
-static void pins_off(void) { P_IN(mIO | mCK); }
+static volatile bool swdOn;                   /* линия подключена для меню; любое отпускание ножек это сбрасывает */
+static void pins_off(void) { P_IN(mIO | mCK); swdOn = false; }
 static bool wake(uint32_t *id)
 {
   pins_on();
@@ -205,10 +222,11 @@ static bool attach(void)
   if (!ok) {
     pins_off();
     half = 60; mIO = 1u << PIN_A; mCK = 1u << PIN_B;
-    memset(&chip, 0, sizeof chip);
+    if (!quiet) memset(&chip, 0, sizeof chip);
     return fail("DSO не отвечает. Проверь: DSO включён, земля соединена, DIO на D21, CLK на D22, ST-Link отключён");
   }
-  chip.id = id; chip.swapped = mIO != 1u << PIN_A; chip.khz = half == 60 ? 2000 : half == 240 ? 500 : 100;
+  if (!quiet) chip.id = id; 
+  chip.swapped = mIO != 1u << PIN_A; chip.khz = half == 60 ? 2000 : half == 240 ? 500 : 100;
   if (!dpw(0, 0x1E) || !dpw(8, 0) || !dpw(4, 0x50000000)) return fail("Связь с DSO срывается, укороти провода");
   for (int i = 0; i < 100; i++) {
     if (dpr(4, &v) && (v & 0xA0000000) == 0xA0000000) return true;
@@ -619,7 +637,12 @@ static bool do_dso(void)                       /* поставить выбра�
     char nm[48]; snprintf(nm, sizeof nm, "DSO %s с GitHub", g.ver);
     if (!send_(S_WORK, got, FBASE, nm)) return false;
   }
-  return do_flash(S_WORK);
+  say(2, "Записываю в DSO. Экран погаснет или замрёт на несколько секунд, это нормально");
+  delay(500);                                  /* меню успеет это нарисовать */
+  xSemaphoreTake(swdLock, portMAX_DELAY);
+  bool ok = do_flash(S_WORK);
+  pins_off(); xSemaphoreGive(swdLock);
+  return ok;
 }
 static bool to_ota(uint32_t o, const uint8_t *b, uint32_t n)
 {
@@ -647,13 +670,18 @@ static bool do_ota(void)
   return true;
 }
 
+#include "most.h"
+#include "most_bin.h"
+#include "link.h"
+#include "card.h"
+#include "test.h"
 static void worker(void *)
 {
   for (;;) {
     while (!job) ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
     int j = job; job = J_NONE;
     result = 0; msg_[0] = 0; say(0, "Начинаю");
-    bool chipjob = j != J_CHECK && j != J_OTA && j != J_LIST;
+    bool chipjob = j != J_CHECK && j != J_OTA && j != J_LIST && j != J_DSO;
     if (chipjob) xSemaphoreTake(swdLock, portMAX_DELAY);
     switch (j) {
       case J_CONNECT: if (begin_chip()) { which(); if (chip.halted) good("DSO поймана и остановлена. Теперь поставь прошивку или нажми «Сброс»"); else good("DSO на связи"); } break;
@@ -675,7 +703,7 @@ static void worker(void *)
 }
 static bool start(int j)
 {
-  if (busy) return false;
+  if (busy || T.run) return false;
   busy = 1; result = 0; pct = 0; job = j;
   xTaskNotifyGive(work);
   return true;
@@ -928,6 +956,7 @@ static esp_err_t h_do(httpd_req_t *r)
   uint32_t j = num(r, "j", 0);
   if (j < J_CONNECT || j > J_LIST) return text(r, "ok");
   if (busy) return text(r, "Уже идёт работа, подожди");
+  if (T.run) return text(r, "На экране DSO идёт тест. Дождись конца или останови его");
   if (j == J_DSO && !query(r, "m", pickMd5, sizeof pickMd5)) return text(r, "Выбери прошивку");
   if (j == J_ERASE) { eraseFrom = num(r, "a", 0); eraseTo = num(r, "b", 0); }
   return text(r, start(j) ? "ok" : "Уже идёт работа, подожди");
@@ -938,7 +967,7 @@ static esp_err_t h_up(httpd_req_t *r)
   static uint8_t b[2048];
   char nm[140] = "";
   if (!own(r)) return text(r, "Открой страницу ESP заново");
-  if (busy) return text(r, "Уже идёт работа, подожди");
+  if (busy || T.run) return text(r, "Уже идёт работа, подожди");
   uint32_t len = r->content_len, addr = num(r, "a", FBASE), o = 0;
   if (!len || len > SLOT_MAX) return text(r, len ? "Файл больше 128 КБ" : "Файл пустой");
   busy = 1; pct = 0; result = 0; msg_[0] = 0; strcpy(step_, "Загружаю файл в ESP");
@@ -970,7 +999,7 @@ static esp_err_t h_mem(httpd_req_t *r)
   uint32_t a = num(r, "a", FBASE) & ~3u, n = (num(r, "n", 256) + 3) & ~3u;
   bool file = num(r, "f", 0);
   if (!n || n > 0x100000) return text(r, "Неправильная длина");
-  if (busy || xSemaphoreTake(swdLock, pdMS_TO_TICKS(500)) != pdTRUE) { httpd_resp_set_status(r, "503 Busy"); return text(r, "ESP занята"); }
+  if (busy || T.run || xSemaphoreTake(swdLock, pdMS_TO_TICKS(500)) != pdTRUE) { httpd_resp_set_status(r, "503 Busy"); return text(r, "ESP занята"); }
   esp_err_t e = ESP_OK;
   uint8_t keep = result; char km[420]; memcpy(km, msg_, sizeof km);
   bool ok = attach();
@@ -995,41 +1024,65 @@ static esp_err_t h_mem(httpd_req_t *r)
   return e;
 }
 
+/* отчёт тестов, что сейчас в памяти ESP; полный лежит на карте в OTCHET.TXT */
+static esp_err_t h_rep(httpd_req_t *r) { return text(r, rpn ? rp : "Отчётов пока нет"); }
+static httpd_handle_t web;
 static void web_start(void)
 {
   httpd_config_t h = HTTPD_DEFAULT_CONFIG();
   h.stack_size = 8192; h.max_open_sockets = 6; h.lru_purge_enable = true; h.max_uri_handlers = 10;
   httpd_handle_t s = NULL;
   if (httpd_start(&s, &h)) return;
+  web = s;
   static const struct { const char *p; httpd_method_t m; esp_err_t (*h)(httpd_req_t *); } u[] = {
     { "/", HTTP_GET, h_root }, { "/s", HTTP_GET, h_stat }, { "/scan", HTTP_GET, h_scan }, { "/wifi", HTTP_POST, h_wifi },
-    { "/do", HTTP_POST, h_do }, { "/up", HTTP_POST, h_up }, { "/mem", HTTP_GET, h_mem },
+    { "/do", HTTP_POST, h_do }, { "/up", HTTP_POST, h_up }, { "/mem", HTTP_GET, h_mem }, { "/otchet", HTTP_GET, h_rep },
   };
-  for (int i = 0; i < 7; i++) { httpd_uri_t x; memset(&x, 0, sizeof x); x.uri = u[i].p; x.method = u[i].m; x.handler = u[i].h; httpd_register_uri_handler(s, &x); }
+  for (int i = 0; i < 8; i++) { httpd_uri_t x; memset(&x, 0, sizeof x); x.uri = u[i].p; x.method = u[i].m; x.handler = u[i].h; httpd_register_uri_handler(s, &x); }
 }
 
-void setup()
+#include "ui.h"
+static void wifi_on(void)
 {
-  pinMode(PIN_LED, OUTPUT);
-  pinMode(PIN_SDCS, INPUT_PULLUP);
-  pinMode(PIN_A, INPUT_PULLUP); pinMode(PIN_B, INPUT_PULLUP);
-  prefs.begin("dsoesp", false);
-  slots_init(); nets_load();
-  snprintf(myMd5, sizeof myMd5, "%s", ESP.getSketchMD5().c_str());
-  swdLock = xSemaphoreCreateMutex();
-  xTaskCreatePinnedToCore(worker, "work", 10240, NULL, 3, &work, 1);
   WiFi.persistent(false);
   WiFi.setAutoReconnect(false);
   WiFi.mode(WIFI_AP_STA);
   WiFi.setSleep(false);
   WiFi.softAP(AP_NAME, AP_PASS);
   web_start();
+  wi = -1; wnext = millis(); wifiOn = true;
+}
+static void wifi_off(void)
+{
+  if (web) { httpd_stop(web); web = NULL; }
+  MDNS.end();
+  WiFi.disconnect(false); delay(50);
+  WiFi.mode(WIFI_OFF);
+  addSt = 0; wifiOn = false;
+}
+void setup()
+{
+  pinMode(PIN_LED, OUTPUT);
+  pinMode(PIN_SDCS, INPUT_PULLUP);
+  pinMode(PIN_BOOT, INPUT_PULLUP);
+  pinMode(PIN_A, INPUT_PULLUP); pinMode(PIN_B, INPUT_PULLUP);
+  prefs.begin("dsoesp", false);
+  slots_init(); nets_load();
+  snprintf(myMd5, sizeof myMd5, "%s", ESP.getSketchMD5().c_str());
+  swdLock = xSemaphoreCreateMutex();
+  xTaskCreatePinnedToCore(worker, "work", 10240, NULL, 3, &work, 1);
+  wifi_on();
+  tst_init();
+  xTaskCreatePinnedToCore(ui_loop, "ui", 8192, NULL, 2, NULL, 0);
 }
 void loop()
 {
-  static bool valid = false;
-  wifi_loop();
+  static bool valid = false; static uint32_t boot = 0;
+  if (digitalRead(PIN_BOOT)) boot = 0; else if (!boot) boot = millis(); else if (millis() - boot > 3000) wifiWant = true;
+  if (dsoGone) wifiWant = true;                /* DSO молчит: страница нужна, чтобы его прошить */
+  if (wifiWant != wifiOn) { if (wifiWant) wifi_on(); else if (!busy) wifi_off(); }
+  if (wifiOn) wifi_loop();
   if (!valid && millis() > 15000) { valid = true; esp_ota_mark_app_valid_cancel_rollback(); }
-  digitalWrite(PIN_LED, busy ? millis() / 100 % 2 : WiFi.status() == WL_CONNECTED ? millis() % 2000 < 60 : millis() % 1000 < 500);
+  digitalWrite(PIN_LED, busy || T.run ? millis() / 100 % 2 : WiFi.status() == WL_CONNECTED ? millis() % 2000 < 60 : wifiOn ? millis() % 1000 < 500 : millis() % 3000 < 60);
   delay(20);
 }
