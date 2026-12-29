@@ -36,8 +36,26 @@ static int aHi = 15000, aLo = 9000;           /* уровни, мВ; для «с
 static const uint16_t auPau[5] = { 200, 1000, 5000, 10000, 30000 }, auTmo[7] = { 10, 20, 50, 100, 200, 500, 1000 };   /* мс */
 static const uint16_t vs2[9] = { 500, 200, 100, 50, 20, 10, 5, 2, 1 };        /* вольт на деление, шаг 10 мВ */
 static int k_vs(uint32_t info) { int k = (int)(info & 255) - 4; return k < 0 ? 0 : k > 8 ? 8 : k; }
-static int pt_mv(int pt, uint32_t info) { return pt * 825 * (int)vs2[k_vs(info)] / 2048; }          /* точки от нуля в милливольты */
-static int mv_pt(int mv, uint32_t info) { int d = 825 * (int)vs2[k_vs(info)]; int64_t v = (int64_t)mv * 2048; return (v + (v < 0 ? -d : d) / 2) / d; }
+/* поправка вольт. Для положений, которые не проверяли, берётся среднее по проверенным */
+static struct { uint16_t g[9]; int16_t z[9]; uint32_t mask; } K;      /* множитель x10000, нуль в 1/16 точки, что проверено */
+static int cal_g(int k)
+{
+  if (K.mask >> k & 1) return K.g[k];
+  int s = 0, n = 0; for (int i = 0; i < 9; i++) if (K.mask >> i & 1) { s += K.g[i]; n++; }
+  return n ? s / n : 10000;
+}
+static int cal_z(int k) { return K.mask >> k & 1 ? K.z[k] : 0; }
+static int pt16_mv(int p, uint32_t info)      /* точки x16 от нуля в милливольты */
+{
+  int k = k_vs(info); int64_t v = (int64_t)(p - cal_z(k)) * 825 * vs2[k] * cal_g(k), d = 2048LL * 16 * 10000;
+  return (v + (v < 0 ? -d : d) / 2) / d;
+}
+static int pt_mv(int pt, uint32_t info) { return pt16_mv(pt * 16, info); }
+static int mv_pt(int mv, uint32_t info)
+{
+  int k = k_vs(info); int64_t d = 825LL * vs2[k] * cal_g(k), v = (int64_t)mv * 2048 * 10000 + d * cal_z(k) / 16;
+  return (v + (v < 0 ? -d : d) / 2) / d;
+}
 static struct {
   volatile uint8_t st, stop;                  /* st: 0 нет, 1 пишем, 2 закрываем */
   volatile uint32_t nm, nch, total;

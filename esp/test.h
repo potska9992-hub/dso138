@@ -731,6 +731,7 @@ static void tst_init(void)
   recMode = prefs.getInt("rmode", 0) % 3; recDur = prefs.getInt("rdur", 0) & 3;
   aKind = prefs.getInt("ak", 0) % 5; aPau = prefs.getInt("ap", 1) % 5; aTmo = prefs.getInt("at", 2) % 7;
   aHi = prefs.getInt("ah", 15000); aLo = prefs.getInt("al", 9000);
+  if (prefs.getBytes("cal", &K, sizeof K) != sizeof K) memset(&K, 0, sizeof K);
   atMask = prefs.getInt("am", 15); atReps = prefs.getInt("ar", 1);
   int r = esp_reset_reason();
   bool live = KEEP.magic == RTMAGIC && KEEP.chk == (KEEP.job ^ KEEP.sec_ ^ KEEP.rep << 8 ^ KEEP.step << 16 ^ 0x5A17C0DEu);

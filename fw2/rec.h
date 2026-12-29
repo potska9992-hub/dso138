@@ -118,6 +118,7 @@ static void lv_draw(void){
  lv_arm();}
 
 // ---- непрерывные замеры: АЦП без остановки, 72 МГц / 6 / 14 = 857143 в секунду
+static uint8_t avg_on;static uint32_t av_s,av_n;
 static struct{uint8_t dec,skip;uint8_t*w;int n;uint32_t mn,mx,k;}A; // w: куда писать, n: байт в посылке
 static void a_open(void){                  // начать посылку
  uint32_t k=no++;MB.made=MB.made+1;A.n=0;A.skip=fh-ft>=NB;
@@ -136,7 +137,8 @@ static void isr_adc(void){
   else if(A.dec==1)for(int i=0;i<N/2;i+=8)a_byte((p[i]+p[i+1]+p[i+2]+p[i+3]+p[i+4]+p[i+5]+p[i+6]+p[i+7])>>7);
   else for(int i=0;i<N/2;i++){uint32_t x=p[i];if(x<A.mn)A.mn=x;if(x>A.mx)A.mx=x;
    if(++A.k==171){a_byte(A.mn>>4);a_byte(A.mx>>4);A.mn=4095;A.mx=0;A.k=0;}}
-  if(L.on)lv_feed(p,N/2);}}
+  if(L.on)lv_feed(p,N/2);
+  if(avg_on){uint32_t s=0;for(int i=0;i<N/2;i++)s+=p[i];av_s+=s;if(++av_n==256){MX.avg=av_s>>9;MX.avgn=MX.avgn+1;av_s=av_n=0;}}}}
 static void adc_cont(int on){
  DMA1_1->CCR=0;DMA_IFCR=0xF;
  if(!on){ADC1->CR2=1;return;}
@@ -153,7 +155,7 @@ static void stream_start(int m,uint32_t w,uint32_t sd){
  fh=ft=no=0;seed=sd;cpha=w&1;MB.made=MB.sent=MB.lost=0;MX.infono=0;
  RDY_0;GPIOA->CRL=(GPIOA->CRL&0xF000FFFF)|0x0B430000;
  us(200);
- if(m==3){A.dec=w>>8&3;A.mn=4095;A.mx=0;A.k=0;a_open();mode=m;MB.st=m;adc_cont(1);return;}
+ avg_on=0;if(m==3){avg_on=w>>15&1;av_s=av_n=0;A.dec=w>>8&3;A.mn=4095;A.mx=0;A.k=0;a_open();mode=m;MB.st=m;adc_cont(1);return;}
  mode=m;MB.st=m;
  if(m==1){TIM2->CR2=0;TIM2->CCER=0;TIM2->PSC=83;TIM2->ARR=FR_DATA-1;TIM2->CNT=0;TIM2->EGR=1;TIM2->SR=0;TIM2->DIER=1;TIM2->CR1=1;}}
 
@@ -184,6 +186,10 @@ static int utext(int x,int y,const char*s,uint16_t fg,uint16_t bg,int pad){
   lcd_bits(x,y,g,16,fg,bg);x+=8;n++;}
  if(n<pad){int w=(pad-n)*8;if(x+w>320)w=320-x;lcd_fill(x,y,w,16,bg);}
  return x;}
+static void cal_set(const uint32_t*t){      // новая таблица: в работу и на память
+ uint32_t b[11];b[0]=0x4C414331;for(int i=0;i<9;i++)CAL[i]=b[i+1]=t[i];b[10]=cal_sum(t);
+ if(memcmp((void*)PG_CAL,b,sizeof b)){fl_unlock();fl_erase(PG_CAL);fl_write(PG_CAL,b,22);}
+ MX.cal=b[10];}
 static uint32_t cb[MOST_RING/2+1];
 static void run(void){
  uint32_t t=MB.tail,n=MB.head-t;
@@ -206,7 +212,8 @@ static void run(void){
  case OP_LED:if(a)GPIOA->BRR=0x8000;else GPIOA->BSRR=0x8000;break;
  case OP_LIVE:lv_show(a,cb[1]);break;
  case OP_EXIT:quit=1;break;
- case OP_LVL:lv_level(cb[1]);break;}
+ case OP_LVL:lv_level(cb[1]);break;
+ case OP_CAL:if(len==10&&!mode)cal_set(cb+1);break;}
  MB.tail=t+len;}
 static void sw_scan(void){                 // переключатели делителя и входа
  int v=clamp(4+3*sw3(adc2(2))+sw3(adc2(1)),4,12),c=2-sw3(adc2(3));uint32_t i=v|c<<8;
@@ -218,7 +225,10 @@ static void sw_scan(void){                 // переключатели дел�
 static void rec_init(void){
  for(uint32_t i=0;i<sizeof MB/4;i++)((vu32*)&MB)[i]=0;
  for(uint32_t i=0;i<sizeof MX/4;i++)((vu32*)&MX)[i]=0;
- MX.feat=1;SCB_DEMCR|=0x1000000;DWT_CNT=0;DWT_CTRL|=1;
+ MX.feat=2;
+ const uint32_t*c=(const uint32_t*)PG_CAL;int ok=c[0]==0x4C414331&&c[10]==cal_sum(c+1);
+ for(int i=0;i<9;i++){CAL[i]=ok?c[i+1]:10000;if((CAL[i]&0xFFFF)<5000||(CAL[i]&0xFFFF)>15000)CAL[i]=10000;}
+ MX.cal=ok?c[10]:0;SCB_DEMCR|=0x1000000;DWT_CNT=0;DWT_CTRL|=1;
  MB.clkhz=72000000;MB.ver=2|MV_SCOPE;MB.epoch=1;__asm volatile("dmb");MB.magic=MOST_MAGIC;}
 static void prio(int on){SCB_SHPR3=on?0xF0000000:0;NVIC_IPR(13)=on?0x10:0;NVIC_IPR(11)=on?0x20:0;NVIC_IPR(28)=on?0x40:0;}
 static void menu_run(void){

@@ -20,7 +20,7 @@ static const char *const mdName[3] = { "быстрый, 857 тыс/с", "дол�
 static const char *const lvT[LV_NTB] = { "50 мкс", "0.1 мс", "0.2 мс", "0.5 мс", "1 мс", "2 мс", "5 мс", "10 мс", "20 мс", "50 мс", "0.1 с", "0.2 с", "0.5 с", "1 с", "2 с" };
 static uint8_t lvTb = 7;
 static void u_live(int on) { uint32_t *p = u_get(2); p[0] = OP_LIVE | 2 << 8 | (uint32_t)on << 16; p[1] = lvTb; }
-static bool feat;                              /* DSO умеет сетку и линии уровней */
+static uint8_t feat;                            /* DSO умеет сетку и линии уровней */
 static int lv_yy(int mv, uint32_t info, const most2_t *x) { int y = LV_Y + LV_H / 2 - ((mv_pt(mv, info) + (int)x->vpos) * 41 >> 6); return y < LV_Y || y >= LV_Y + LV_H ? 0xFFFF : y; }
 static void u_level(uint32_t info, const most2_t *x)
 {
@@ -96,6 +96,7 @@ static const char *n_rec(int i, char *b, int n)
   snprintf(b, n, "%s%*s %8s %-4s %*s%s", d, 11 - u8len(d), "", t, m, 8 - u8len(z), "", z);
   return b;
 }
+static void cal_push(void);
 #include "view.h"
 static int recs(void)
 {
@@ -216,6 +217,106 @@ static int au_menu(void)
     au_save(); if (e == -2) return e;
   }
 }
+/* ---------- поправка вольт ---------- */
+static void cal_push(void)                     /* таблица хранится в ESP; если в DSO другая, отдать */
+{
+  uint32_t t[10], v = 0; if (feat < 2 || T.run) return;
+  for (int k = 0; k < 9; k++) t[k + 1] = (uint32_t)cal_g(k) | (uint32_t)(uint16_t)cal_z(k) << 16;
+  if (!lk_get(MOST2_ADDR + offsetof(most2_t, cal), &v) || v == cal_sum(t + 1) || (!v && !K.mask)) return;
+  t[0] = OP_CAL | 10 << 8; u_flush(); lk_send(t, 10);
+}
+static const char *vd_s(int k, char *b, int n) { int m = vs2[k] * 10; if (m >= 1000) snprintf(b, n, "%d В", m / 1000); else if (m >= 100) snprintf(b, n, "0.%d В", m / 100); else snprintf(b, n, "%d мВ", m); return b; }
+static uint32_t cal_info(void) { uint32_t v = 0; lk_get(MOST2_ADDR, &v); return v; }
+static const char *n_cal(int i, char *b, int n)
+{
+  char a[20]; if (!i) return "Проверить по мультиметру"; if (i == 10) return "Убрать все поправки";
+  int k = i - 1, g = cal_g(k) - 10000; bool d = K.mask >> k & 1;
+  if (d || K.mask) snprintf(b, n, "%-6s %s%d.%d %%%s", vd_s(k, a, sizeof a), g < 0 ? "-" : "+", abs(g) / 100, abs(g) % 100 / 10, d ? "  проверено" : "  среднее"); else snprintf(b, n, "%-6s нет", vd_s(k, a, sizeof a));
+  return b;
+}
+/* среднее n раз по 0.15 с, в точках x256; -1 связь пропала, -2 переключили вольты или вход, -3 замеры не идут */
+static int cal_avg(int n, uint32_t info, int *out)
+{
+  most2_t x; int64_t s = 0; uint32_t no = 0; int k = -1; uint32_t t = millis();
+  while (k < n) {
+    if (u_key(20) == K_LOST) return -1;
+    bool ok = false; if (lk_take(100)) { ok = lk_rd(MOST2_ADDR, (uint32_t *)&x, 11); lk_give(); }
+    if (ok && x.info != info) return -2;
+    if (ok && x.avgn != no) { no = x.avgn; t = millis(); if (k >= 0) s += x.avg; k++; }     /* первое могло начаться до нас */
+    if (millis() - t > 2500) return -3;
+  }
+  *out = s / n / 4 - (512 + x.ofs) * 256; return 0;
+}
+static const char *cv_s(int k, int mv, char *b, int n) { if (vs2[k] >= 50) return lvl_s(mv, b, n); snprintf(b, n, "%s%d.%03d В", mv < 0 ? "-" : "", abs(mv) / 1000, abs(mv) % 1000); return b; }   /* на мелких положениях нужны милливольты */
+static int cal_do_(uint32_t info)              /* 0 готово или отказ, -2 связь */
+{
+  char a[30], b[360]; int k = k_vs(info), z = 0, m = 0, r; static const char *ti = "Поправка вольт";
+  auto bad = [&](int r) { return r == -1 ? -2 : say_screen(ti, r == -2 ? "Во время проверки сдвинули переключатель. Начни сначала" : "DSO не отдаёт замеры. Повтори", CL_YELLOW); };
+  bool all = true;
+  for (;;) {                                   /* 1: нуль */
+    if (all) {
+      all = false; u_clear(ti, "OK замерить нуль   SEL назад");
+      snprintf(b, sizeof b, "Проверяем положение %s", vd_s(k, a, sizeof a)); u_text(8, 32, b, CL_CYAN, 0, 38, 38);
+      u_wrap(56, "1. Нуль. Соедини иглу щупа с его же земляным зажимом и нажми OK", CL_WHITE);
+    }
+    int q = u_key(200); if (q == K_LOST) return -2; if (q == K_REDRAW) all = true; if (ISK(q, KEY_SEL)) return 0; if (ISK(q, KEY_OK)) break;
+  }
+  u_text(8, 130, "Меряю", CL_YELLOW, 0, 38, 38); u_flush();
+  if ((r = cal_avg(8, info, &z))) return bad(r);
+  if (abs(z) > 60 * 256) return say_screen(ti, "Нуль слишком далеко. Щуп соединён со своей землёй? Если да, выставь нуль в осциллографе: SEL до левой метки и держать OK", CL_YELLOW);
+  int lo = vs2[k] * 10 * 3, hi = vs2[k] * 10 * 8; all = true; bool set = false; int val = 0; uint32_t t = 0, no = 0; int rp_ = 0;
+  if (hi > 30000) { lo = 12000; hi = 30000; }
+  for (;;) {                                   /* 2: известное напряжение */
+    if (all) {
+      all = false; t = 0; u_clear(ti, "+ - число  OK сохранить  SEL назад");
+      char d[30]; snprintf(b, sizeof b, "2. Подключи постоянное напряжение от %s до %s и мультиметр туда же", vstr(lo, a, sizeof a), vstr(hi, d, sizeof d)); u_wrap(32, b, CL_WHITE);
+      u_wrap(144, "Кнопками + и - поставь то, что показывает мультиметр. Держать: быстрее", CL_GRAY);
+    }
+    most2_t x; bool got = false; if (lk_take(100)) { got = lk_rd(MOST2_ADDR, (uint32_t *)&x, 11); lk_give(); }
+    if (got && x.info != info) return bad(-2);
+    if (t && millis() - t > 3000) return bad(-3);
+    if (got && (!t || x.avgn != no)) {         /* новое среднее; кнопки при этом не теряются */
+      t = millis(); no = x.avgn; m = (int)x.avg / 4 - (512 + x.ofs) * 256;
+      int raw = (int)((int64_t)(m - z) * 825 * vs2[k] / (2048LL * 256)); if (!set) val = raw;
+      snprintf(b, sizeof b, "DSO без поправки: %s", cv_s(k, raw, a, sizeof a)); u_text(8, 92, b, CL_GREEN, 0, 38, 38);
+      snprintf(b, sizeof b, "Мультиметр:       %s", cv_s(k, val, a, sizeof a)); u_text(8, 114, b, CL_YELLOW, 0, 38, 38);
+    }
+    int q = u_key(60); if (q == K_LOST) return -2; if (q == K_REDRAW) { all = true; continue; }
+    if (ISK(q, KEY_SEL)) return 0;
+    int d = ISR_(q, KEY_INC) ? 1 : ISR_(q, KEY_DEC) ? -1 : 0;
+    if (d) {
+      rp_ = q >> 8 ? rp_ + 1 : 0; int st = vs2[k] >= 50 ? 10 : 1; if (!set) val = val / st * st; set = true; val += d * st * (rp_ > 8 ? 10 : 1);
+      snprintf(b, sizeof b, "Мультиметр:       %s", cv_s(k, val, a, sizeof a)); u_text(8, 114, b, CL_YELLOW, 0, 38, 38); continue;
+    }
+    if (!ISK(q, KEY_OK)) continue;
+    u_text(8, 190, "Меряю", CL_YELLOW, 0, 38, 38); u_flush();
+    if ((r = cal_avg(8, info, &m))) return bad(r);
+    int64_t p = m - z; int pm = (int)(p * 825 * vs2[k] / (2048LL * 256));
+    if (abs(pm) < lo / 2) { if (say_screen(ti, "Напряжение слишком маленькое, поправка выйдет неточной", CL_YELLOW)) return -2; all = true; continue; }
+    int g = (int)(((int64_t)val * 2048 * 256 * 10000 + (p * 825 * vs2[k]) / 2) / (p * 825 * vs2[k]));
+    if (g < 8500 || g > 11500) { if (say_screen(ti, "Разница больше 15 %. Проверь: щуп 1:1, вход DC, число с мультиметра", CL_YELLOW)) return -2; all = true; continue; }
+    K.g[k] = g; K.z[k] = z / 16; K.mask |= 1u << k; prefs.putBytes("cal", &K, sizeof K);
+    g -= 10000; snprintf(b, sizeof b, "Готово. Положение %s: поправка %s%d.%02d %%. Она уже действует в осциллографе, при записи и в просмотре, старые записи тоже пересчитаются", vd_s(k, a, sizeof a), g < 0 ? "-" : "+", abs(g) / 100, abs(g) % 100);
+    return say_screen(ti, b, CL_GREEN) == -2 ? -2 : 0;
+  }
+}
+static int cal_menu(void)
+{
+  int at = 0;
+  if (feat < 2) return say_screen("Поправка вольт", "Обнови DSO до новой сборки 2.0", CL_YELLOW);
+  for (;;) {
+    int r = menu("Поправка вольт", 11, n_cal, &at), e = 0;
+    if (r < 0) return r == -2 ? r : 0;
+    if (!r) {
+      uint32_t info = cal_info();
+      if (info >> 8) e = say_screen("Поправка вольт", "Поставь переключатель входа на DC и повтори", CL_YELLOW);
+      else if (!lk_stream(3, 1 << 15, 0)) e = say_screen("Поправка вольт", "DSO не начал измерять", CL_RED);
+      else { e = cal_do_(info); u_flush(); lk_stream(0, 0, 0); cal_push(); }
+    }
+    if (r == 10 && K.mask) { int a = 0; e = menu("Убрать все поправки?", 2, n_del, &a); if (e == 1) { memset(&K, 0, sizeof K); prefs.putBytes("cal", &K, sizeof K); cal_push(); } if (e != -2) e = 0; }
+    if (e == -2) return e;
+  }
+}
 static int clock_set(void)                     /* взять время по Wi-Fi и выключить его */
 {
   bool was = wifiWant; int r = need_net("Часы");
@@ -235,21 +336,23 @@ static const char *n_set(int i, char *b, int n)
   if (i == 0) snprintf(b, n, "Режим: %s", mdName[recMode]);
   if (i == 1) snprintf(b, n, "Длительность: %s", d[recDur]);
   if (i == 2) snprintf(b, n, "Метки сами: %s", akName[aKind]);
-  if (i == 3) { time_t t = time(NULL); struct tm k; localtime_r(&t, &k); if (t > 1700000000) strftime(b, n, "Часы: %d.%m.%Y %H:%M", &k); else snprintf(b, n, "Часы: не стоят, взять по Wi-Fi"); }
-  if (i == 4) return "Сервис: карта, прошивки, тесты";
+  if (i == 3) return "Поправка вольт";
+  if (i == 4) { time_t t = time(NULL); struct tm k; localtime_r(&t, &k); if (t > 1700000000) strftime(b, n, "Часы: %d.%m.%Y %H:%M", &k); else snprintf(b, n, "Часы: не стоят, взять по Wi-Fi"); }
+  if (i == 5) return "Сервис: карта, прошивки, тесты";
   return b;
 }
 static int settings(void)
 {
   int at = 0;
   for (;;) {
-    int r = menu("Настройки", 5, n_set, &at), e = 0;
+    int r = menu("Настройки", 6, n_set, &at), e = 0;
     if (r < 0) return r == -2 ? r : 0;
     if (r == 0) { recMode = (recMode + 1) % 3; prefs.putInt("rmode", recMode); }
     if (r == 1) { recDur = (recDur + 1) & 3; prefs.putInt("rdur", recDur); }
     if (r == 2) e = au_menu();
-    if (r == 3) e = clock_set();
-    if (r == 4) e = main_menu(true);
+    if (r == 3) e = cal_menu();
+    if (r == 4) e = clock_set();
+    if (r == 5) e = main_menu(true);
     if (e == -2) return e;
   }
 }
@@ -270,7 +373,8 @@ static void x_rmain(bool all)
 static void rec_ui(void)
 {
   int at = 0; uint32_t v = 0;
-  feat = lk_get(MOST2_ADDR + offsetof(most2_t, feat), &v) && v >= 1 && v < 100;
+  feat = lk_get(MOST2_ADDR + offsetof(most2_t, feat), &v) && v < 100 ? v : 0;
+  cal_push();
   if (T.run && (T.kind == TJ_DSO ? dso_rec() : test_screen()) == -2) return;
   for (;;) {
     if (!T.run) tst_start(TJ_CARD);

@@ -204,19 +204,24 @@ void isr_systick(void){
 static int quiet(void){return T>=TB_QUIET&&(TIM2->CR1&1)&&ms-cap_t0<=3+(uint32_t)(2*N*1000/(T>TB_20US-1?500000:(uint32_t)t_rate[T-1]));}
 
 // ---- измерения
+// ---- поправка вольт: своя для каждого положения делителя, приходит от ESP и хранится в последней странице
+#define PG_CAL 0x0800FC00u
+static uint32_t CAL[9];
+static int cal_z(void){return((int16_t)(CAL[S.vsen-4]>>16)+8)>>4;}
 static void measure(void){
+ int so=S.ofs+cal_z();
  int max=0,min=0xFFF,sum=0,peak=T<=TB_PEAK;uint32_t sq=0;const Cell*b=probe?W:vb;int s=probe?0:vb==W?pk_i%N:vs;
- for(int i=0;i<N;i++){Cell c=b[i];int d=C_M(c)-S.ofs,h=C_HI(c)-S.ofs,l=C_LO(c)-S.ofs;if(h>max)max=h;if(l<min)min=l;sum+=d;sq+=(d-512)*(d-512);if(peak)sq+=tmp[i]*tmp[i];}
- int avg=sum/N;if(b==W&&!probe)cap_avg=clamp(avg+S.ofs,0,1023);
+ for(int i=0;i<N;i++){Cell c=b[i];int d=C_M(c)-so,h=C_HI(c)-so,l=C_LO(c)-so;if(h>max)max=h;if(l<min)min=l;sum+=d;sq+=(d-512)*(d-512);if(peak)sq+=tmp[i]*tmp[i];}
+ int avg=sum/N;if(b==W&&!probe)cap_avg=clamp(avg+so,0,1023);
  M.ok=max<0xFFD&&min>3;M.max=max-512;M.min=min-512;M.avg=avg-512;M.pp=max-min;M.rms=(int)sqrtf((float)sq/N);
  int n,w,hs=0;float rate;
  if(peak){__asm volatile("cpsid i");n=QP.n;w=QP.w;hs=QP.hs;__asm volatile("cpsie i");rate=PEAK_RATE;M.freq_ok=n>0;if(!n)return;}
  else{
   // верх и низ считаем от середины сигнала, а не от нуля
   int mid=(max+min)/2,g=M.pp/8<8?8:M.pp/8,rise=0,fall=0,r1=0,rl=0,f1=0,fl=0;
-  q_level(clamp((min+S.ofs)*4,0,4095),clamp((max+S.ofs)*4,0,4095));
-  int hi=C_M(b[s])-S.ofs>mid;
-  for(int i=0;i<N;i++){int d=C_M(b[i])-S.ofs;
+  q_level(clamp((min+so)*4,0,4095),clamp((max+so)*4,0,4095));
+  int hi=C_M(b[s])-so>mid;
+  for(int i=0;i<N;i++){int d=C_M(b[i])-so;
    if(hi){if(d<=mid-g){if(!fall++)f1=i;fl=i;if(rise)hs+=i-rl;hi=0;}}
    else if(d>=mid+g){if(!rise++)r1=i;rl=i;hi=1;}}
   M.freq_ok=Q.ok=rise>1||fall>1;
@@ -252,7 +257,7 @@ static int aset(void){                     // после каждого изме
 
 // ---- числа в текст
 static void volts(int v,char*o,int level){ // v в точках экрана
- int k=S.vsen-4;uint32_t m=(uint32_t)(v<0?-v:v)*825u*t_vs2[k]/2048u;char sg=v<0?'-':' ';char d[5];
+ int k=S.vsen-4;uint32_t m=(uint32_t)(v<0?-v:v)*825u*t_vs2[k]/2048u;m=(m*(CAL[k]&0xFFFF)+5000)/10000;char sg=v<0?'-':' ';char d[5];
  for(int i=4;i>=0;i--){d[i]='0'+m%10;m/=10;}
  if(S.vsen<10){o[0]=sg;o[1]=d[0];o[2]=d[1];o[3]='.';o[4]=d[2];o[5]=d[3];o[6]='V';o[7]=0;
   if(o[1]=='0'){if(level)o[1]=' ';else{o[1]=sg;o[0]=' ';}}}
@@ -418,7 +423,7 @@ static void key(int k){
   if(focus==F_TB){S.meas^=M_SHOW;mdirty=1;if(!(S.meas&M_SHOW)){lcd_fill(205,20,100,80,0);lcd_fill(15,20,140,70,0);}changed();}
   else if(focus==F_LVL){S.lvl=(M.max+M.min)/2*4;set_level_pwm();update(D_PANEL);changed();}
   else if(focus==F_HPOS){S.hpos=(N-300)/2;update(D_PANEL);changed();}
-  else if(focus==F_VPOS){S.ofs=clamp(cap_avg-512,-500,500);set_level_pwm();changed();}
+  else if(focus==F_VPOS){S.ofs=clamp(cap_avg-512-cal_z(),-500,500);set_level_pwm();changed();}
   break;
  case K_SAVE:wave_save();break;case K_LOAD:wave_load();break;
  case K_RESET:{int v=S.vsen,c=S.cpl;S=defset;S.vsen=v;S.cpl=c;probe_end();set_level_pwm();changed();cap_start=1;}break;}}

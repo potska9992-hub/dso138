@@ -5,15 +5,17 @@
 #define VY 22
 #define VW 300
 #define VH 138
-enum { VM_PAN, VM_ZOOM, VM_CUR, VM_MARK };
+enum { VM_PAN, VM_ZOOM, VM_CUR, VM_MARK, VM_VOLT, VM_N };
 static struct {
   int64_t N, p, span;                         /* всего байт; левый край и ширина окна */
+  int mid;                                    /* середина того, что видно, мВ */
   int tb; uint8_t mode, act; bool curs;       /* tb: номер развёртки, -1 вся запись */
   int64_t cur[2];
   int mk;                                     /* текущая метка, -1 нет */
   uint8_t c[VW * 2];                          /* столбики: минимум, максимум; 255, 0 нет данных */
   uint8_t q[VW * 2];                          /* они же на экране */
   int div, top;                               /* мВ на деление, мВ верхнего края */
+  bool man, hgt;                              /* вольты выбраны вручную; + и - двигают по высоте */
   uint32_t kC, kG; bool bad;                  /* какой кусок в rb, какие пары в rL; карта не читается */
   int fx, fw;                                 /* рамка внизу */
 } V;
@@ -65,7 +67,7 @@ static void v_read(void)
 }
 /* ---------- вольты и время ---------- */
 static uint32_t v_info(int64_t p) { uint32_t r = R.h.info; for (uint32_t i = 0; i < R.h.nch && R.chp[i] <= p; i++) r = R.chi[i]; return r; }
-static int v_mv(int raw, uint32_t info) { return pt_mv(raw * 4 - 512 - R.h.ofs, info); }
+static int v_mv(int raw, uint32_t info) { return pt_mv(raw * 4 + 2 - 512 - R.h.ofs, info); }     /* + 2: середина ступеньки */
 static int64_t v_pos(int c) { return V.p + V.span * c / VW; }
 static double v_us(int64_t bytes) { return (double)bytes * 7 * R.h.div2 / 12; }
 static double tb_us(int i) { static const uint8_t m[3] = { 1, 2, 5 }; double u = m[i % 3]; for (int k = i / 3; k; k--) u *= 10; return u; }
@@ -98,6 +100,8 @@ static void v_scale(void)                      /* вольты на делени
   int lo = 1 << 30, hi = -(1 << 30);
   for (int c = 0; c < VW; c++) if (V.c[c * 2] <= V.c[c * 2 + 1]) { uint32_t f = v_info(v_pos(c)); int a = v_mv(V.c[c * 2], f), b = v_mv(V.c[c * 2 + 1], f); if (a < lo) lo = a; if (b > hi) hi = b; }
   if (lo > hi) { lo = -1000; hi = 1000; }
+  V.mid = (lo + hi) / 2;
+  if (V.man) return;
   static const uint8_t m[3] = { 1, 2, 5 }; int d = 10;
   int mn = pt_mv(16, R.h.info) / 3; if (mn < 1) mn = 1;     /* мельче шума не растягивать */
   for (int i = 0; i < 15; i++) {
@@ -149,7 +153,18 @@ static void v_wave(void)
   }
 }
 static int c_x(int k) { int64_t d = V.cur[k] - V.p; if (d < 0 || d >= V.span) return -1; return d * VW / V.span; }
-static void v_curs(void) { for (int k = 0; k < 2; k++) { int x = c_x(k); if (x >= 0) u_fill(VX + x, VY, 1, VH, k ? CL_ORANGE : CL_CYAN); } }
+/* курсор, который двигаешь: сплошной, буква на цветном фоне. Второй пунктиром, буква цветная на чёрном */
+static int c_lx(int x) { return x > VW - 10 ? x - 9 : x + 2; }             /* где стоит буква */
+static void v_curs(void)
+{
+  for (int i = 0; i < 2; i++) {
+    int k = i ? V.act : !V.act, x = c_x(k), col = k ? CL_ORANGE : CL_CYAN; if (x < 0) continue;
+    bool on = k == V.act && V.mode == VM_CUR;
+    if (on) u_fill(VX + x, VY, 1, VH, col); else for (int y = 0; y < VH; y += 10) u_fill(VX + x, VY + y, 1, 5, col);
+    u_text(VX + c_lx(x), VY + VH - 17, k ? "B" : "A", on ? CL_BLACK : col, on ? col : CL_BLACK, 0, 1);
+  }
+}
+static void v_curs_off(void) { for (int k = 0; k < 2; k++) { int x = c_x(k); if (x < 0) continue; int a = c_lx(x) < x ? c_lx(x) : x, n = 11; if (a < 0) a = 0; if (a + n > VW) n = VW - a; v_col(a, n); } }
 #define SY 167                                 /* полоска всей записи */
 #define SH 24
 static uint8_t vs_[VW * 2];
@@ -165,7 +180,7 @@ static void v_strip(void)
 {
   int lo = R.h.lo, hi = R.h.hi, sp = hi - lo; if (sp < 4) sp = 4;
   for (int c = 0; c < VW; c++) { int L = R.col[c * 2], H = R.col[c * 2 + 1]; if (L > H) { vs_[c * 2] = vs_[c * 2 + 1] = SH - 1; continue; } vs_[c * 2] = (hi - H) * (SH - 1) / sp; vs_[c * 2 + 1] = (hi - L) * (SH - 1) / sp; }
-  u_fill(0, SY - 6, 320, SH + 9, 0);
+  u_fill(0, SY - 6, 320, SH + 13, 0);
   for (int c = 0; c < VW; c += 100) v_strip_col(c, 100);
   int last = -9;
   for (uint32_t i = 0; i < R.h.nm; i++) { int x = (int64_t)(R.m[i] & ~1u) * VW / V.N; if (x > VW - 1) x = VW - 1; if (x == last) continue; last = x; u_fill(VX + x, SY - 6, 1, 4, R.m[i] & 1 ? CL_CYAN : CL_ORANGE); }
@@ -184,8 +199,10 @@ static void v_readout(void)                    /* две строки под г�
   snprintf(b, sizeof b, "dt %s   1/dt %s", us_s(fabs(dt), a, sizeof a), d); u_text(8, 163, b, CL_WHITE, 0, 38, 38);
   if (ok[0]) snprintf(a, sizeof a, "%s", vstr(mv[0], c, sizeof c)); else strcpy(a, "--");
   if (ok[1]) snprintf(d, sizeof d, "%s", vstr(mv[1], c, sizeof c)); else strcpy(d, "--");
-  snprintf(b, sizeof b, "A%s%s", ok[0] && ap[0] ? "~" : " ", a); u_text(8, 180, b, CL_CYAN, 0, 11, 11);
-  snprintf(b, sizeof b, "B%s%s", ok[1] && ap[1] ? "~" : " ", d); u_text(96, 180, b, CL_ORANGE, 0, 11, 11);
+  for (int k = 0; k < 2; k++) {                /* активный: на цветном фоне */
+    int col = k ? CL_ORANGE : CL_CYAN; bool on = k == V.act;
+    snprintf(b, sizeof b, "%s%s%s", k ? "B" : "A", ok[k] && ap[k] ? "~" : " ", k ? d : a); u_text(8 + k * 88, 180, b, on ? CL_BLACK : col, on ? col : CL_BLACK, 10, 10);
+  }
   if (ok[0] && ok[1]) snprintf(b, sizeof b, "dU%s%s", ap[0] || ap[1] ? "~" : " ", vstr(mv[1] - mv[0], c, sizeof c)); else strcpy(b, "dU --");
   u_text(184, 180, b, CL_WHITE, 0, 16, 16);
 }
@@ -198,15 +215,29 @@ static void v_top(void)
   else snprintf(b, sizeof b, "%s", pos_s(V.mode == VM_CUR ? V.cur[V.act] : V.p, u < 1000, a, sizeof a));
   u_text(8, 3, b, V.mode == VM_MARK && V.mk >= 0 && R.m[V.mk] & 1 ? CL_CYAN : CL_YELLOW, 0, 22, 22);
   if (V.div >= 1000) snprintf(c, sizeof c, "%d В", V.div / 1000); else snprintf(c, sizeof c, "%d мВ", V.div);
-  snprintf(b, sizeof b, "%s  %s", c, tdiv_s(a, sizeof a));
-  char d[60]; int n = u8len(b); snprintf(d, sizeof d, "%*s%s", n < 17 ? 17 - n : 0, "", b); u_text(176, 3, d, CL_CYAN, 0, 17, 17);
+  if (V.div >= 1000 || V.div < 100) ; else snprintf(c, sizeof c, "0.%d В", V.div / 100);
+  int n = u8len(c); u_text(184, 3, "", CL_CYAN, 0, 7, 7); u_text(184 + (7 - n) * 8, 3, c, V.man ? CL_YELLOW : CL_CYAN, 0, 0, 7);    /* вольты: жёлтые, если выбраны вручную */
+  tdiv_s(a, sizeof a); n = u8len(a); u_text(240, 3, "", CL_CYAN, 0, 9, 9); u_text(240 + (9 - n) * 8, 3, a, CL_CYAN, 0, 0, 9);
 }
 static void v_tabs(void)
 {
-  static const char *const t[4] = { "Сдвиг", "Масштаб", "Курсоры", "Метки" }; static const int16_t x[4] = { 4, 62, 136, 210 };
-  static const char *const f[4] = { "+ - листать  SEL режим  OK меню", "+ ближе  - дальше  OK вся запись", "+ - двигать  OK курсор A/B", "+ вперёд  - назад  OK меню" };
-  for (int i = 0; i < 4; i++) { bool on = i == V.mode; int w = u8len(t[i]) * 8 + 8; u_fill(x[i], 198, w, 18, on ? CL_YELLOW : CL_DARK); u_text(x[i] + 4, 199, t[i], on ? CL_BLACK : CL_WHITE, on ? CL_YELLOW : CL_DARK, 0, 8); }
-  u_foot(f[V.mode]); u_text(272, 222, "", CL_FOOT, 0, 0, 0);
+  static const char *const t[VM_N] = { "Сдвиг", "Масштаб", "Курсоры", "Метки", "Вольты" }; static const int16_t x[VM_N] = { 4, 56, 124, 192, 244 };
+  static const char *const f[VM_N] = { "+ - листать  SEL режим  OK меню", "+ ближе  - дальше  OK вся запись", "", "+ вперёд  - назад  OK меню", "" };
+  for (int i = 0; i < VM_N; i++) { bool on = i == V.mode; int w = u8len(t[i]) * 8 + 8; u_fill(x[i], 198, w, 18, on ? CL_YELLOW : CL_DARK); u_text(x[i] + 4, 199, t[i], on ? CL_BLACK : CL_WHITE, on ? CL_YELLOW : CL_DARK, 0, 8); }
+  u_foot(V.mode == VM_CUR ? (V.act ? "+ - двигать B   OK взять A" : "+ - двигать A   OK взять B")
+       : V.mode == VM_VOLT ? (V.hgt ? "+ выше  - ниже   OK вольты" : V.man ? "+ - вольты  OK высота, держать: авто" : "Сейчас авто.  + - выбрать вольты") : f[V.mode]);
+}
+/* вольты на клетку вручную: масштаб больше не меняется сам */
+static const uint16_t vdiv[11] = { 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000 };
+static bool v_volt(int d)                      /* d: 1 крупнее, -1 мельче */
+{
+  int i = 0; while (i < 10 && vdiv[i] < V.div) i++;
+  int o = i; i -= d; if (i < 0) i = 0; if (i > 10) i = 10;
+  if (i == o && V.man) return false;
+  int c = V.man && abs(V.mid - (V.top - 3 * V.div)) > 3 * V.div ? V.top - 3 * V.div : V.mid;     /* середина сигнала остаётся посередине */
+  V.div = vdiv[i]; V.man = true; V.hgt = false;
+  int q = c / V.div; if (c % V.div * 2 > V.div) q++; if (c % V.div * 2 < -V.div) q--;
+  V.top = (q + 3) * V.div; return true;
 }
 /* ---------- положение ---------- */
 static void v_set(int64_t p) { if (p > V.N - V.span) p = V.N - V.span; if (p < 0) p = 0; V.p = p; }
@@ -248,8 +279,8 @@ static int viewer_(void)                       /* 0 выход, 1 удалить
   for (;;) {
     if (w & ALL) { u_fill(0, 0, 320, 240, 0); w = ALL | WAVE | TOP | TABS; }
     if (w & WAVE) { v_wave(); if (V.bad) { snprintf(t, sizeof t, "Карта не читается"); u_text(90, 84, t, CL_RED, 0, 0, 20); } if (V.curs) v_curs(); }
-    if (V.mode == VM_CUR) { if (w & (ALL | TABS)) { u_fill(0, SY - 6, 320, SH + 9, 0); V.fw = 0; } if (w) v_readout(); }
-    else if (w & (ALL | TABS)) v_strip(); else if (w & WAVE) v_frame(true);
+    if (V.mode == VM_CUR) { if (w & (ALL | TABS)) { u_fill(0, SY - 6, 320, SH + 13, 0); V.fw = 0; } if (w) v_readout(); }
+    else if (w & (ALL | TABS)) { if (V.fw && !(w & ALL)) v_frame(true); else v_strip(); } else if (w & WAVE) v_frame(true);
     if (w & (TOP | WAVE | CUR)) v_top();
     if (w & TABS) v_tabs();
     w = 0;
@@ -259,7 +290,7 @@ static int viewer_(void)                       /* 0 выход, 1 удалить
     if (k == (KEY_SEL | EV_LONG << 8)) return 0;
     int d = ISR_(k, KEY_INC) ? 1 : ISR_(k, KEY_DEC) ? -1 : 0; rp_ = d && k >> 8 ? rp_ + 1 : 0;
     if (ISK(k, KEY_SEL)) {
-      V.mode = (V.mode + 1) & 3; w = TABS | TOP;
+      V.mode = (V.mode + 1) % VM_N; w = TABS | TOP; V.hgt = false;
       if (V.mode == VM_CUR) { for (int i = 0; i < 2; i++) if (c_x(i) < 0 || !V.curs) V.cur[i] = V.p + V.span * (i + 1) / 3; V.curs = true; w |= WAVE; }
       else if (V.curs && V.mode == VM_MARK) { V.curs = false; w |= WAVE; }
       if (V.mode == VM_MARK) { V.mk = -1; }
@@ -270,13 +301,18 @@ static int viewer_(void)                       /* 0 выход, 1 удалить
       if (ok) { v_whole(); w = WAVE | TOP; }
       if (d) { int64_t m = V.p + V.span / 2; int o = V.tb; if (V.tb < 0) { if (d > 0) v_tb(tb_all() - 1, m, VW / 2); } else v_tb(V.tb - d, m, VW / 2); if (o != V.tb) w = WAVE | TOP; }
     } else if (V.mode == VM_CUR) {
-      if (ok) { V.act ^= 1; w = CUR; }
+      if (ok) { V.act ^= 1; v_curs_off(); v_curs(); w = CUR | TABS; }
       if (d) {
-        int x = c_x(V.act); if (x >= 0) { v_col(x, 1); }
+        v_curs_off();
         int64_t st = V.span / VW; if (st < 1) st = 1; if (rp_ > 3) st *= 4; if (rp_ > 15) st *= 3;
         int64_t c = V.cur[V.act] + d * st; if (c < V.p) c = V.p; if (c > V.p + V.span - 1) c = V.p + V.span - 1; if (c > V.N - 1) c = V.N - 1; V.cur[V.act] = c;
         v_curs(); w = CUR;
       }
+    } else if (V.mode == VM_VOLT) {
+      if (k == (KEY_OK | EV_LONG << 8)) { V.man = V.hgt = false; w = WAVE | TOP | TABS; }
+      else if (ok && V.man) { V.hgt = !V.hgt; w = TABS; }
+      if (d && V.hgt) { V.top -= d * V.div / 2; w = WAVE; }
+      else if (d && k >> 8 == EV_PRESS && v_volt(d)) w = WAVE | TOP | TABS;
     } else {
       if (V.mode == VM_PAN && d) { int64_t o = V.p, st = V.span / 10 * (rp_ > 12 ? 5 : rp_ > 4 ? 2 : 1); if (st < 1) st = 1; v_set(V.p + d * st); if (o != V.p) w = WAVE | TOP; }
       if (V.mode == VM_MARK && d && R.h.nm) {
