@@ -3,7 +3,7 @@
 enum { K_NONE = 0, K_REDRAW = 0x1000, K_LOST = 0x2000 };
 static volatile bool dsoGone = false;
 static uint32_t ob[200]; static int on_;       /* накопленные команды */
-static uint32_t uEpoch, uEv, uMs, uMsAt; static bool uUp;
+static uint32_t uEpoch, uEv, uMs, uMsAt; static bool uUp; static int uGap = 6;   /* uGap: как часто спрашивать DSO, мс */
 
 static void u_flush(void) { if (on_) { lk_send(ob, on_); on_ = 0; } }
 static uint32_t *u_get(int n) { if (on_ + n > 200) u_flush(); uint32_t *p = ob + on_; on_ += n; return p; }
@@ -29,6 +29,7 @@ static int u_key(int ms)
   for (;;) {
     int r = lk_poll();
     if (r == LK_OK) {
+      if (M.ver & MV_SCOPE) return K_LOST;            /* на экране осциллограф, меню закрыто */
       uint32_t n = millis();
       if (M.ms != uMs) { uMs = M.ms; uMsAt = n; }
       else if (n - uMsAt > 1500) return K_LOST;       /* часы стоят: программа в DSO зависла или её нет */
@@ -37,7 +38,7 @@ static int u_key(int ms)
     } else if (r == LK_BUSY) uMsAt = millis();
     else if (millis() - uMsAt > 1500) return K_LOST;
     if (millis() - t0 >= (uint32_t)ms) return K_NONE;
-    delay(6);
+    delay(uGap);
   }
 }
 #define ISK(k, c) (((k) & 0xFFF) == (c))                       /* нажатие */
@@ -61,6 +62,7 @@ static void u_clear(const char *t, const char *f) { u_fill(0, 22, 320, 218, CL_B
 #define ROWS 10
 /* меню. Возвращает номер, -1 назад, -2 связь пропала. name(i) даёт текст пункта */
 typedef const char *(*name_t)(int i, char *b, int n);
+static void (*mExtra)(bool all) = NULL;        /* что ещё нарисовать под пунктами */
 static void m_row(int i, int top, int cur, int n, name_t f)
 {
   char b[160] = ""; int y = 28 + (i - top) * 19; bool s = i == cur;
@@ -78,7 +80,8 @@ static int menu(const char *title, int n, name_t f, int *at, bool back = true)
     int o = top;
     if (cur < top) top = cur; if (cur >= top + ROWS) top = cur - ROWS + 1;
     if (o != top) for (int i = top; i < top + ROWS; i++) m_row(i, top, cur, n, f);
-    if (all) { u_clear(title, back ? MOVE : "+ - выбор   OK войти"); for (int i = top; i < top + ROWS && i < n; i++) m_row(i, top, cur, n, f); if (!n) u_text(8, 60, "Пусто", CL_GRAY, 0, 0, 20); all = false; }
+    if (all) { u_clear(title, back ? MOVE : "+ - выбор   OK войти"); for (int i = top; i < top + ROWS && i < n; i++) m_row(i, top, cur, n, f); if (!n) u_text(8, 60, "Пусто", CL_GRAY, 0, 0, 20); if (mExtra) mExtra(true); all = false; }
+    else if (mExtra) mExtra(false);
     if (n > ROWS) { int h = 188 * ROWS / n, y = 28 + (188 - h) * top / (n - ROWS); u_fill(312, 28, 4, y - 28, CL_DARK); u_fill(312, y, 4, h, CL_WHITE); u_fill(312, y + h, 4, 216 - y - h, CL_DARK); }
     int k = u_key(200);
     if (k == K_LOST) return -2;
@@ -124,6 +127,7 @@ static int test_screen(bool quick = false)
   for (;;) {
     bool r = T.run;
     if (quick && !r && T.ok == 1) return 0;
+    if (T.kind == TJ_DSO && R.st == 1) return 5;           /* запись пошла: у неё свой экран */
     if (all || strcmp(ti, T.title) || r != run) {
       run = r; memcpy(ti, T.title, sizeof ti);
       if (all || r) { u_clear(ti, r ? "SEL остановить" : "OK назад"); memset(was, 0, sizeof was); pct = -2; }
@@ -151,6 +155,7 @@ static int test_screen(bool quick = false)
 }
 static int run_test(int j, bool quick = false)
 {
+  for (int i = 0; i < 80 && T.run && T.kind == TJ_CARD; i++) if (u_key(100) == K_LOST) return -2;   /* карту проверяли в фоне */
   if (!tst_start(j)) return say_screen("Занято", "ESP сейчас занята: идёт работа со страницы. Подожди и повтори", CL_YELLOW);
   return test_screen(quick);
 }
@@ -279,17 +284,18 @@ static int files(void)
 static const char *n_fmt(int i, char *, int) { return i ? "Да, стереть всё и форматировать" : "Нет, назад"; }
 static const char *n_card(int i, char *, int)
 {
-  static const char *t[4] = { "Что за карта, сколько свободно", "Файлы", "Скорость", "Форматировать" }; return t[i];
+  static const char *t[5] = { "Что за карта, сколько свободно", "Файлы", "Скорость", "Форматировать", "Проверить новую карту, 18 мин" }; return t[i];
 }
 static int cardmenu(void)
 {
   static int at = 0;
   for (;;) {
-    int r = menu("Карта памяти", 4, n_card, &at), e = 0;
+    int r = menu("Карта памяти", 5, n_card, &at), e = 0;
     if (r < 0) return r;
     if (r == 0) e = run_test(TJ_CARD);
     if (r == 1) e = files();
     if (r == 2) e = run_test(TJ_SPEED);
+    if (r == 4) e = run_test(TJ_NEW);
     if (r == 3) { int a = 0; e = menu("Стереть всю карту?", 2, n_fmt, &a); if (e == 1) e = run_test(TJ_FORMAT); else if (e != -2) e = 0; }
     if (e == -2) return e;
   }
@@ -310,18 +316,18 @@ static int job_screen(const char *title, int j)
   }
   return 0;
 }
-static int need_net(void)                      /* 1 сеть есть, 0 нет, -2 связь с DSO пропала */
+static int need_net(const char *ti = "Прошивки")                      /* 1 сеть есть, 0 нет, -2 связь с DSO пропала */
 {
   uint32_t t0 = millis(); bool all = true;
-  if (nnet == 0) return say_screen("Прошивки", "Домашняя сеть Wi-Fi не записана. Один раз добавь её на странице ESP: сеть DSO-ESP, пароль 88888888, адрес 192.168.4.1, вкладка «Связь»", CL_YELLOW);
+  if (nnet == 0) return say_screen(ti, "Домашняя сеть Wi-Fi не записана. Один раз добавь её на странице ESP: сеть DSO-ESP, пароль 88888888, адрес 192.168.4.1, вкладка «Связь»", CL_YELLOW);
   wifiWant = true;
   while (WiFi.status() != WL_CONNECTED) {
-    if (all) { u_clear("Прошивки", "SEL назад"); u_text(8, 60, "Подключаюсь к домашнему Wi-Fi", CL_WHITE, 0, 0, 38); all = false; }
+    if (all) { u_clear(ti, "SEL назад"); u_text(8, 60, "Подключаюсь к домашнему Wi-Fi", CL_WHITE, 0, 0, 38); all = false; }
     u_bar((millis() - t0) / 450);
     int k = u_key(200);
     if (k == K_LOST) return -2; if (k == K_REDRAW) all = true;
     if (ISK(k, KEY_SEL)) return 0;
-    if (millis() - t0 > 45000) return say_screen("Прошивки", "Домашний Wi-Fi не отвечает. Проверь, что роутер включён", CL_RED);
+    if (millis() - t0 > 45000) return say_screen(ti, "Домашний Wi-Fi не отвечает. Проверь, что роутер включён", CL_RED);
   }
   if (millis() - t0 > 100) for (int i = 0; i < 15; i++) if (u_key(100) == K_LOST) return -2;   /* только вошли в сеть: дать ей опомниться */
   return 1;
@@ -419,21 +425,23 @@ static const char *n_main(int i, char *, int)
 {
   static const char *t[6] = { "Тесты", "Карта памяти", "Прошивки", "Wi-Fi", "Отчёты", "Выход в осциллограф" }; return t[i];
 }
-static void main_menu(void)                    /* до потери связи или выхода */
+static int main_menu(bool v2)                  /* до потери связи или выхода; v2: это «Сервис» версии 2 */
 {
   int at = 0;
   for (;;) {
     bool ram = M.ver >> 8 & 1;                 /* мост запущен поверх осциллографа */
-    int r = menu(ram ? "DSO138 и ESP32" : "DSO138 test", ram ? 6 : 5, n_main, &at, false), e = 0;
+    int r = menu(v2 ? "Сервис" : ram ? "DSO138 и ESP32" : "DSO138 test", ram ? 6 : 5, n_main, &at, v2), e = 0;
+    if (r == -1) return 0;
     if (r == 0) e = tests();
     if (r == 1) e = cardmenu();
     if (r == 2) e = fwmenu();
     if (r == 3) e = wifimenu();
     if (r == 4) e = report();
-    if (r == 5) { at = 0; dso_reset(); return; }
-    if (r == -2 || e == -2) return;
+    if (r == 5) { at = 0; dso_reset(); return -2; }
+    if (r == -2 || e == -2) return -2;
   }
 }
+#include "dso2.h"
 static void ui_loop(void *)
 {
   uint32_t seen = millis(), hold = 0, stuck = 0, lastMs = 0; bool met = false;
@@ -447,8 +455,9 @@ static void ui_loop(void *)
       if (M.ms != lastMs) {                    /* мост живой */
         lastMs = M.ms; stuck = 0;
         uMs = M.ms; uMsAt = millis(); uEpoch = 0; uEv = M.evn; on_ = 0;
+        if ((M.ver & 255) > 1) { if (M.ver & MV_SCOPE) scope_wait(); else rec_ui(); hold = 0; continue; }
         if (T.run && test_screen() == -2) continue;
-        main_menu(); hold = 0; delay(30);
+        main_menu(false); hold = 0; delay(30);
         continue;
       }
       if (!stuck) stuck = millis();

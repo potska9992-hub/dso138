@@ -57,7 +57,7 @@ static u64 rd_cb(uc_engine*u,u64 off,unsigned sz,void*d){u32 a=0x40000000+(u32)o
  case 0x40021004:v=(v&~0xc)|((v&3)<<2);break;
  case 0x4002200c:v=0x20;break;
  case 0x40013800:v=0xc0;break;
- case 0x40010808:v=(odrA&0x8000)|(pa8<<8)|0x40;break;
+ case 0x40010808:v=(odrA&0x8000)|(pa8<<8)|0x40|(getenv("ESPON")?0x20:0);break;
  case 0x40010c08:v=(((odrB&0x0f00))|((keys&1)?0:0x1000)|((keys&2)?0:0x2000)|((keys&4)?0:0x4000)|((keys&8)?0:0x8000));
    v|=(REG(0x40010c00)&0x33333333)==0x33333333?(odrB&255):lcd_r();break;
  case 0x40010c0c:v=odrB;break;case 0x4001100c:v=odrC;break;case 0x4001080c:v=odrA;break;
@@ -105,6 +105,7 @@ static u64 sys_r(uc_engine*u,u64 off,unsigned sz,void*d){u32 w=off&~3;
 static void sys_w(uc_engine*u,u64 off,unsigned sz,u64 v,void*d){u32 w=off&~3;
  if(w==0x10){stk[0]=v;stk_last=now;}else if(w==0x14)stk[1]=v;
  else if(w>=0x100&&w<0x120)iser[(w-0x100)/4]|=v;else if(w>=0x180&&w<0x1a0)iser[(w-0x180)/4]&=~v;}
+static u64 dwt_r(uc_engine*u,u64 off,unsigned sz,void*d){return off==4?(u32)now:0;}static void dwt_w(uc_engine*u,u64 off,unsigned sz,u64 v,void*d){}
 // ---- время
 static void trig(double t);
 static void sample(double t){conv1=1;if(need0){need0=0;t0=t;runs=0;}runs++;int a=stuck1?0:signal_at(t+1e-9);
@@ -150,7 +151,7 @@ int main(int c,char**v){ // emu fw.bin script [lcdlog]
  uc_mem_map_ptr(uc,0,65536,UC_PROT_ALL,flash);
  uc_mem_map(uc,0x20000000,20480,UC_PROT_ALL);memset(ram,0xA5,20480);uc_mem_write(uc,0x20000000,ram,20480);
  uc_mem_map(uc,0x10000000,4096,UC_PROT_ALL);u16 bx[8]={0xe7fe,0xe7fe,0xe7fe};uc_mem_write(uc,0x10000000,bx,16);
- uc_mmio_map(uc,0x40000000,0x30000,rd_cb,0,wr_cb,0);uc_mmio_map(uc,0xE000E000,0x1000,sys_r,0,sys_w,0);
+ uc_mmio_map(uc,0x40000000,0x30000,rd_cb,0,wr_cb,0);uc_mmio_map(uc,0xE000E000,0x1000,sys_r,0,sys_w,0);uc_mmio_map(uc,0xE0001000,0x1000,dwt_r,0,dwt_w,0);
  uc_hook h;uc_hook_add(uc,&h,UC_HOOK_MEM_INVALID,bad,0,1,0);
  u32 sp=*(u32*)flash,pc=*(u32*)(flash+4)&~1u;uc_reg_write(uc,UC_ARM_REG_SP,&sp);
  int N=60;u32 rnd=1; // шаг меняется, иначе он может совпасть с длиной цикла программы и прерывания не пройдут

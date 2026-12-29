@@ -40,7 +40,7 @@ static int lk_poll(void)
   uint32_t t[HDR_WORDS]; int r = LK_NONE;
   if (lk_rd(MOST_ADDR, t, HDR_WORDS)) {
     r = LK_OTHER;
-    if (t[0] == MOST_MAGIC && (t[1] & 255) == MOST_VER) { memcpy(&M, t, sizeof t); r = LK_OK; w32(MOFF(hb), ++hbn); }
+    if (t[0] == MOST_MAGIC && ((t[1] & 255) == 1 || (t[1] & 255) == 2)) { memcpy(&M, t, sizeof t); r = LK_OK; w32(MOFF(hb), ++hbn); }
   }
   lk_give();
   return r;

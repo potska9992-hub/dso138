@@ -1,11 +1,11 @@
 /* Тесты и работа с картой. Идут отдельной задачей, экран только показывает строки T.ln */
 #pragma once
-enum { TJ_NONE, TJ_WIRES, TJ_REC, TJ_VER, TJ_AUTO, TJ_CARD, TJ_SPEED, TJ_FORMAT, TJ_DIR, TJ_DEL };
+enum { TJ_NONE, TJ_WIRES, TJ_REC, TJ_VER, TJ_AUTO, TJ_CARD, TJ_SPEED, TJ_FORMAT, TJ_DIR, TJ_DEL, TJ_DSO, TJ_LIST, TJ_OPEN, TJ_NEW };
 #define TLN 10
 #define RATE 857143u                          /* поток DSO, байт/с */
 #define FPC (CH / FR_DATA)                    /* посылок в куске */
 static struct {
-  volatile uint8_t job, run, stop;            /* run: работа идёт */
+  volatile uint8_t job, run, stop, kind;      /* run: работа идёт, kind: какая */
   volatile uint8_t ok;                        /* 1 прошло, 2 не прошло, 3 остановлено */
   volatile int pct;                           /* -1: полосы нет */
   char title[60];
@@ -105,11 +105,13 @@ static struct {
   uint32_t seed;
   volatile uint32_t n, good, bad, gaps, slips, first[3];
   uint32_t next, miss;
+  bool real; uint8_t hold;                    /* настоящие замеры, проверить их не с чем; на сколько мс можно придержать DSO */
   /* запись в кольцо */
   bool sink, open, drop_; uint32_t cur, part, total;
   volatile uint32_t dropb, fmax, fnow, half, held, pk;
 } X;
 static uint32_t cno[MAXN];                    /* какой это кусок файла */
+static uint8_t cms[MAXN], rxDec;              /* каких посылок в куске нет, по битам; сжатие в DSO */
 static volatile uint32_t head, tail;
 static TaskHandle_t rxTask, writer;
 static portMUX_TYPE xm = portMUX_INITIALIZER_UNLOCKED;
@@ -134,7 +136,7 @@ static void ring_close(void)                  /* кусок собран: отд
   if (!X.open) return;
   X.open = false;
   if (X.drop_) return;
-  while (X.part < FPC) zr4(cq[head % cN] + FR_DATA * X.part++, FR_DATA);
+  while (X.part < FPC) { cms[head % cN] |= 1 << X.part; zr4(cq[head % cN] + FR_DATA * X.part++, FR_DATA); }
   cno[head % cN] = X.cur;
   head = head + 1;
   uint32_t f = (head - tail) * CH;   uint32_t h = (cN - 1) * CH / 2; if (f > h && X.fnow <= h) X.half = X.half + 1;
@@ -147,14 +149,15 @@ static void ring_put(uint32_t no, const uint32_t *d)
   if (X.open && c != X.cur) ring_close();
   if (c >= X.total) { X.fin = 1; xTaskNotifyGive(writer); return; }
   if (!X.open) {
-    /* буфер полон: чуть придержать приём, у самого DSO есть запас ещё на 14 мс */
+    /* буфер полон: чуть придержать приём, у самого DSO тоже есть небольшой запас */
     if (head - tail >= (uint32_t)cN - 1) X.held = X.held + 1;
-    for (int i = 0; i < 11 && head - tail >= (uint32_t)cN - 1; i++) delay(1);
+    for (int i = 0; i < X.hold && head - tail >= (uint32_t)cN - 1; i++) delay(1);
     X.open = true; X.cur = c; X.part = 0; X.drop_ = head - tail >= (uint32_t)cN - 1;
+    if (!X.drop_) cms[head % cN] = 0;
   }
   if (X.drop_) X.dropb = X.dropb + 1;
   else {
-    while (X.part < p) zr4(cq[head % cN] + FR_DATA * X.part++, FR_DATA);
+    while (X.part < p) { cms[head % cN] |= 1 << X.part; zr4(cq[head % cN] + FR_DATA * X.part++, FR_DATA); }
     cp4(cq[head % cN] + FR_DATA * p, d, FR_DATA); X.part = p + 1;
   }
   if (p == FPC - 1) { ring_close(); if (c + 1 >= X.total) { X.fin = 1; xTaskNotifyGive(writer); } }
@@ -168,7 +171,7 @@ static void rx_frame(void)
   uint32_t no = w[1], skip = no - X.next;
   X.gaps = X.gaps + (skip > X.miss ? skip - X.miss : 0); X.miss = 0;
   uint32_t v = fr_first(no, X.seed), e = 0;
-  for (int i = 2; i < FR_SIZE / 4; i++) { e |= w[i] ^ v; v = FR_NEXT(v); }
+  if (!X.real) for (int i = 2; i < FR_SIZE / 4; i++) { e |= w[i] ^ v; v = FR_NEXT(v); }
   if (e) X.bad = X.bad + 1; else X.good = X.good + 1;
   X.next = no + 1;
   if (X.sink) ring_put(no, w + 2);
@@ -236,7 +239,7 @@ static bool rx_open(uint32_t hz, int phase, int mode, uint32_t total)
   if (!X.fr) return false;
   memset(X.fr, 0xEE, FR_SIZE + 8);            /* если в отчёте останется EE, данные не дошли до памяти */
   rx_xfer(4);                    /* холостая передача ставит такт в исходное положение */
-  X.seed = esp_random(); X.sink = total > 0; X.total = total;
+  X.seed = esp_random(); X.sink = total > 0; X.total = total; X.real = mode == 3; X.hold = (M.ver & 255) > 1 ? 7 : 11;
   gpio_num_t r = (gpio_num_t)tpin[0];
   gpio_set_direction(r, GPIO_MODE_INPUT); gpio_set_pull_mode(r, GPIO_PULLDOWN_ONLY);
   gpio_set_intr_type(r, GPIO_INTR_ANYEDGE);
@@ -244,7 +247,7 @@ static bool rx_open(uint32_t hz, int phase, int mode, uint32_t total)
   X.lv = 0;
   if (xTaskCreatePinnedToCore(rx_loop, "rx", 3072, NULL, 19, &rxTask, 1) != pdPASS) { rxTask = NULL; return false; }
   gpio_isr_handler_add(r, rdy_isr, NULL); gpio_intr_enable(r);
-  return lk_stream(mode, phase, X.seed);
+  return lk_stream(mode, phase | rxDec << 8, X.seed);
 }
 
 /* ---------- 1. провода ---------- */
@@ -322,6 +325,12 @@ static bool wires(void)
   rep("Итог: хорошо, предел %u МГц, для записи %u МГц", UU((SPD[top] + 500000) / 1000000), UU((SPD[spd] + 500000) / 1000000));
   return true;
 }
+/* эталон: карта SD32G, измерено 29.12.2026. Новая карта должна быть не хуже, допуск 10 % на разброс от теста к тесту */
+#define ET_W 1428u                            /* запись, КБ/с */
+#define ET_R 1750u                            /* чтение, КБ/с */
+#define ET_P 59u                              /* самая долгая запись, мс */
+#define ET_B 64u                              /* занято буфера, КБ */
+static struct { uint32_t w, r, p, b, lost; } bench;
 /* ---------- 2. запись ---------- */
 typedef struct { uint32_t seed, total, sn; } last_t;   /* что лежит в DSOTEST.BIN */
 static bool recf(const char *f, ...)
@@ -416,6 +425,7 @@ static bool record(void)
   rep("Записи по длительности: до 20 мс %u, до 30 %u, до 50 %u, до 100 %u, дольше %u", UU(hist[0]), UU(hist[1]), UU(hist[2]), UU(hist[3]), UU(hist[4]));
   { char q[250]; int k = 0; for (uint32_t i = 0; i <= mi && k < 240; i++) k += snprintf(q + k, sizeof q - k, " %u", mpk[i]); rep("Буфер по минутам, КБ:%s", q); }
   if (cerr[0]) rep("%s", cerr);
+  bench.p = pmax / 1000; bench.b = fmax / 1024; bench.lost = (gaps + drop) * FR_DATA / 1000;
   if (curJob == TJ_AUTO) { KEEP.lost += (gaps + drop) * FR_DATA / 1000; KEEP.buf = buf / 1024; if (fmax / 1024 > KEEP.fmax) KEEP.fmax = fmax / 1024; if (pmax / 1000 > KEEP.pmax) KEEP.pmax = pmax / 1000; }
   tl(3, "Буфер: максимум %u из %u КБ", UU(fmax / 1024), UU(buf / 1024));
   tl(1, "Записано %u из %u МБ", UU((uint64_t)done * CH / 1000000), UU((uint64_t)total * CH / 1000000));
@@ -521,6 +531,7 @@ static bool job_speed(void)
   if (!ok) return recf("%s", cerr[0] ? cerr : "Карта не читается");
   T.pct = 100;
   tl(2, "Самая долгая запись %u мс", UU(pmax / 1000));
+  bench.w = kw; bench.r = kr;
   bool good = kw > 1000;
   tl(4, good ? "\1Для записи с DSO подходит" : "\2Мало: нужно больше 1000 КБ/с");
   rep("Карта %s %u МБ: запись %u КБ/с, чтение %u КБ/с, самая долгая запись %u мс, ошибок %u", C.name, UU(C.mb), UU(kw), UU(kr), UU(pmax / 1000), UU(werr));
@@ -633,6 +644,36 @@ static bool autotest(void)
   rep("Итог: %s", all_ok ? "хорошо, всё прошло" : "не прошло");
   return all_ok;
 }
+/* новая карта: скорость, запись 10 минут, проверка каждого байта, потом сравнение с эталоном */
+static bool et_line(int l, const char *nm, uint32_t v, uint32_t et, bool more, const char *u)
+{
+  bool ok = more ? v * 10 >= et * 9 : v * 10 <= et * 11;
+  tl(l, "%c%s %u %s, эталон %u", ok ? 1 : 2, nm, UU(v), u, UU(et)); rep("%s %u %s, эталон %u: %s", nm, UU(v), u, UU(et), ok ? "хорошо" : "хуже");
+  return ok;
+}
+static bool job_new(void)
+{
+  uint32_t was = recSec; bool a, b = false, c = false;
+  tclr("Проверка новой карты"); mem_ready();
+  memset(&bench, 0, sizeof bench); recSec = 600;
+  snprintf(tpre, sizeof tpre, "1/3 "); a = job_speed();
+  if (!T.stop && bench.w) { snprintf(tpre, sizeof tpre, "2/3 "); b = record(); }
+  if (!T.stop && b) { snprintf(tpre, sizeof tpre, "3/3 "); c = verify(); }
+  recSec = was; tpre[0] = 0; f_unlink(FN);
+  if (T.stop) return false;
+  char why[160]; snprintf(why, sizeof why, "%s", T.ln[8]);     /* на чём остановились */
+  tclr("Новая карта: итог"); rep_head("НОВАЯ КАРТА, ИТОГ");
+  bool ok = a && b && c;
+  if (bench.w) { ok &= et_line(0, "Запись", bench.w, ET_W, true, "КБ/с"); ok &= et_line(1, "Чтение", bench.r, ET_R, true, "КБ/с"); }
+  if (bench.b) {
+    ok &= et_line(2, "Долгая запись", bench.p, ET_P, false, "мс"); ok &= et_line(3, "Буфер", bench.b, ET_B, false, "КБ");
+    tl(4, "%cПотеряно %u КБ, эталон 0", bench.lost ? 2 : 1, UU(bench.lost)); rep("Потеряно %u КБ", UU(bench.lost));
+  }
+  if (!c) tl(5, "%s", why);
+  tl(8, ok ? "\1Карта подходит" : "\2Карта не подходит"); rep("Итог: %s", ok ? "хорошо, карта подходит" : "карта не подходит");
+  return ok;
+}
+#include "rec.h"
 static void tst_loop(void *)
 {
   for (;;) {
@@ -641,7 +682,7 @@ static void tst_loop(void *)
     bool ok = false;
     if (fresh) {                              /* после перезапуска дождаться, пока DSO ответит */
       uint32_t v = 0;
-      for (int i = 0; i < 150 && !(lk_get(MOFF(magic), &v) && v == MOST_MAGIC); i++) delay(100);
+      for (int i = 0; i < 150 && !(lk_get(MOFF(magic), &v) && v == MOST_MAGIC && lk_get(MOFF(ver), &v) && !(v & MV_SCOPE)); i++) delay(100);
       delay(300); lk_poll();
     }
     switch (j) {
@@ -654,6 +695,10 @@ static void tst_loop(void *)
       case TJ_FORMAT: ok = job_format(); break;
       case TJ_DIR:    ok = job_dir(); break;
       case TJ_DEL:    ok = job_del(); break;
+      case TJ_DSO:    ok = rec_real(); break;
+      case TJ_LIST:   ok = job_list(); break;
+      case TJ_OPEN:   ok = job_open(); break;
+      case TJ_NEW:    ok = job_new(); break;
     }
     if (T.stop) tl(8, "\3Остановлено");
     rep_save();
@@ -665,7 +710,7 @@ static void tst_loop(void *)
 static bool tst_start(int j)
 {
   if (T.run || busy) return false;
-  T.stop = 0; T.ok = 0; T.run = 1; tclr(""); T.job = j;
+  T.stop = 0; T.ok = 0; T.kind = j; T.run = 1; tclr(""); T.job = j;
   xTaskNotifyGive(tstTask);
   return true;
 }
@@ -675,12 +720,13 @@ static void tst_init(void)
   if (spd >= NSPD) spd = -1;
   if (prefs.getBytes("tpin", tpin, 3) != 3) { tpin[0] = 5; tpin[1] = 18; tpin[2] = 19; spd = -1; }
   recSec = prefs.getInt("sec", 600);
+  recMode = prefs.getInt("rmode", 0) % 3; recDur = prefs.getInt("rdur", 0) & 3;
   atMask = prefs.getInt("am", 15); atReps = prefs.getInt("ar", 1);
   int r = esp_reset_reason();
   bool live = KEEP.magic == RTMAGIC && KEEP.chk == (KEEP.job ^ KEEP.sec_ ^ KEEP.rep << 8 ^ KEEP.step << 16 ^ 0x5A17C0DEu);
   bool self = r == ESP_RST_PANIC || r == ESP_RST_INT_WDT || r == ESP_RST_TASK_WDT || r == ESP_RST_WDT || r == ESP_RST_BROWNOUT;
-  if (live && ((r == ESP_RST_SW && (KEEP.job == TJ_REC || KEEP.job == TJ_AUTO)) || (self && KEEP.job == TJ_AUTO))) {
-    recSec = KEEP.sec_; wifiBack = KEEP.wifi; fresh = true; resume = KEEP.job == TJ_AUTO; tclr("Продолжаю"); T.run = 1; T.job = KEEP.job;
+  if (live && ((r == ESP_RST_SW && (KEEP.job == TJ_REC || KEEP.job == TJ_DSO || KEEP.job == TJ_NEW || KEEP.job == TJ_AUTO)) || (self && KEEP.job == TJ_AUTO))) {
+    recSec = KEEP.sec_; wifiBack = KEEP.wifi; fresh = true; resume = KEEP.job == TJ_AUTO; tclr("Продолжаю"); T.kind = KEEP.job; T.run = 1; T.job = KEEP.job;
   } else KEEP.magic = 0;
   xTaskCreatePinnedToCore(tst_loop, "test", 8192, NULL, 4, &tstTask, 1);
 }
