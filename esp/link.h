@@ -67,8 +67,16 @@ static bool lk_send(const uint32_t *b, int n)
 static bool lk_get(uint32_t ad, uint32_t *v) { if (!lk_take(300)) return false; bool ok = lk_rd(ad, v, 1); lk_give(); return ok; }
 static bool lk_stream(int m, int phase, uint32_t seed)
 {
-  uint32_t b[3] = { OP_STREAM | 3 << 8 | (uint32_t)m << 16, (uint32_t)phase, seed };
-  return lk_send(b, 3);
+  uint32_t b[3] = { OP_STREAM | 3 << 8 | (uint32_t)m << 16, (uint32_t)phase, seed }, st = 1, h = 0, t = 0;
+  if (!lk_send(b, 3)) return false;
+  if (m) return true;
+  /* стоп: дождаться, пока DSO его выполнит. Она может ещё рисовать, а старые посылки не должны попасть в новый приём */
+  if (!lk_get(MOFF(head), &h)) return false;
+  for (int i = 0; i < 500; i++) {
+    if (lk_get(MOFF(tail), &t) && (int32_t)(t - h) >= 0 && lk_get(MOFF(st), &st) && !st) return true;
+    delay(1);
+  }
+  return false;
 }
 /* выставить TP11..13 по битам; v < 0 отпустить. Ждёт, пока DSO подтвердит */
 static bool lk_pins(int v)

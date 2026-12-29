@@ -1,6 +1,6 @@
 /* Тесты и работа с картой. Идут отдельной задачей, экран только показывает строки T.ln */
 #pragma once
-enum { TJ_NONE, TJ_WIRES, TJ_REC, TJ_VER, TJ_ALL, TJ_CARD, TJ_SPEED, TJ_FORMAT, TJ_DIR, TJ_DEL };
+enum { TJ_NONE, TJ_WIRES, TJ_REC, TJ_VER, TJ_AUTO, TJ_CARD, TJ_SPEED, TJ_FORMAT, TJ_DIR, TJ_DEL };
 #define TLN 10
 #define RATE 857143u                          /* поток DSO, байт/с */
 #define FPC (CH / FR_DATA)                    /* посылок в куске */
@@ -17,15 +17,20 @@ static uint32_t recSec = 600;                 /* сколько писать */
 #define UU(x) ((unsigned)(x))
 
 /* переживает перезапуск ESP: какую работу продолжить, когда память освободится */
-RTC_NOINIT_ATTR static struct { uint32_t magic, job, sec, wifi; } KEEP;
+RTC_NOINIT_ATTR static struct {
+  uint32_t magic, job, sec_, wifi, chk;       /* sec_: время записи */
+  uint32_t mask, reps, rep, step, hdr, sec, boots, good[4], bad[4], lost, fmax, buf, pmax;   /* автотест */
+} KEEP;
 #define RTMAGIC 0x52454331u
+static uint8_t curJob;
+static char tpre[12];                         /* номер повтора перед заголовком */
 static bool fresh, wifiBack;                  /* только что перезапустились ради памяти; вернуть Wi-Fi после работы */
 static void tl(int i, const char *f, ...)
 {
   char t[160]; va_list a; va_start(a, f); vsnprintf(t, sizeof t, f, a); va_end(a);
   if (i >= 0 && i < TLN) memcpy(T.ln[i], t, sizeof t);
 }
-static void tclr(const char *title) { T.pct = -1; for (int i = 0; i < TLN; i++) T.ln[i][0] = 0; snprintf(T.title, sizeof T.title, "%s", title); }
+static void tclr(const char *title) { T.pct = -1; for (int i = 0; i < TLN; i++) T.ln[i][0] = 0; snprintf(T.title, sizeof T.title, "%s%s", tpre, title); }
 
 /* ---------- отчёт: в памяти и на карте ---------- */
 #define RPN 6000
@@ -102,7 +107,7 @@ static struct {
   uint32_t next, miss;
   /* запись в кольцо */
   bool sink, open, drop_; uint32_t cur, part, total;
-  volatile uint32_t dropb, fmax, fnow, half, held;
+  volatile uint32_t dropb, fmax, fnow, half, held, pk;
 } X;
 static uint32_t cno[MAXN];                    /* какой это кусок файла */
 static volatile uint32_t head, tail;
@@ -133,7 +138,7 @@ static void ring_close(void)                  /* кусок собран: отд
   cno[head % cN] = X.cur;
   head = head + 1;
   uint32_t f = (head - tail) * CH;   uint32_t h = (cN - 1) * CH / 2; if (f > h && X.fnow <= h) X.half = X.half + 1;
-  X.fnow = f; if (f > X.fmax) X.fmax = f;
+  X.fnow = f; if (f > X.fmax) X.fmax = f; if (f > X.pk) X.pk = f;
   xTaskNotifyGive(writer);
 }
 static void ring_put(uint32_t no, const uint32_t *d)
@@ -219,7 +224,7 @@ static void rx_close(void)
 static bool rx_open(uint32_t hz, int phase, int mode, uint32_t total)
 {
   memset((void *)&X, 0, sizeof X);
-  lk_stream(0, 0, 0);
+  if (!lk_stream(0, 0, 0)) return false;
   spi_bus_config_t b; memset(&b, 0, sizeof b);
   b.mosi_io_num = -1; b.miso_io_num = tpin[2]; b.sclk_io_num = tpin[1]; b.quadwp_io_num = -1; b.quadhd_io_num = -1; b.max_transfer_sz = 4092;
   if (spi_bus_initialize(SPI3_HOST, &b, SPI_DMA_CH_AUTO)) return false;
@@ -324,7 +329,11 @@ static bool recf(const char *f, ...)
   tl(8, "\2%s", t); rep("Итог: не прошло. %s", t); return false;
 }
 /* освободить память под буфер: выключить Wi-Fi, а если память раздроблена, перезапустить ESP и продолжить */
-static bool mem_ready(int j)
+static void keep_set(int j)
+{
+  KEEP.job = j; KEEP.sec_ = recSec; KEEP.wifi = wifiBack; KEEP.chk = KEEP.job ^ KEEP.sec_ ^ KEEP.rep << 8 ^ KEEP.step << 16 ^ 0x5A17C0DEu; KEEP.magic = RTMAGIC;
+}
+static bool mem_ready(void)
 {
   if (wifiOn) {
     wifiBack = true; wifiWant = false; tl(0, "Выключаю Wi-Fi: нужна память");
@@ -334,7 +343,7 @@ static bool mem_ready(int j)
   if (cN < POOLOK && !fresh) {
     tl(0, "Освобождаю память, пара секунд");
     if (card_ready()) rep_save();
-    KEEP.magic = RTMAGIC; KEEP.job = j; KEEP.sec = recSec; KEEP.wifi = wifiBack;
+    keep_set(curJob);
     esp_ota_mark_app_valid_cancel_rollback();  /* иначе перезапуск вернёт прежнюю прошивку ESP */
     delay(400); ESP.restart();
   }
@@ -344,8 +353,9 @@ static bool record(void)
 {
   uint32_t s0 = 0, sec = recSec, pmax = 0, p50 = 0, wbad = 0, done = 0, row = 0;
   uint64_t bt = 0;
+  uint32_t hist[5] = { 0 }, mi = 0; uint8_t mpk[60] = { 0 };   /* сколько длились записи; пик буфера по минутам */
   tclr("Запись с DSO на карту");
-  bool mem = spd < 0 || mem_ready(TJ_REC);
+  bool mem = spd < 0 || mem_ready();
   rep_head("ЗАПИСЬ С DSO НА КАРТУ");
   if (spd < 0) return recf("Сначала пройди тест «Провода»");
   if (!mem) return recf("Мало памяти под буфер: свободно %u КБ, кусок %u КБ", UU(heap_caps_get_free_size(MALLOC_CAP_DMA) / 1024), UU(heap_caps_get_largest_free_block(MALLOC_CAP_DMA) / 1024));
@@ -376,6 +386,8 @@ static bool record(void)
       tl(5, "%cПотеряно %u КБ", lost ? 2 : 1, UU(lost));
       tl(6, "%cОшибок: связь %u, карта %u", X.bad || werr ? 2 : 1, UU(X.bad + X.slips), UU(werr));
       T.pct = 100ull * done / total;
+      uint32_t p = X.pk / 1024; if (p > mpk[mi]) mpk[mi] = p;
+      if (s / 60 != mi && s / 60 < 60) { mi = s / 60; X.pk = 0; }
     }
     if (T.stop || why) break;
     if (!a) { if (X.fin) break; if (X.dead) { why = (char *)"DSO перестал слать данные"; break; } ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(50)); continue; }
@@ -384,7 +396,7 @@ static bool record(void)
     while (n < 4 && n < a && k + n < (uint32_t)cN && cq[k + n] == cq[k] + n * CH && cno[k + n] == cno[k] + n) n++;
     int64_t t = NOW();
     bool ok = put(s0 + cno[k] * SPC, cq[k], n * SPC);
-    uint32_t us = NOW() - t; bt += us; if (us > pmax) pmax = us; if (us > 50000) p50++;
+    uint32_t us = NOW() - t; bt += us; if (us > pmax) pmax = us; if (us > 50000) p50++; hist[us < 20000 ? 0 : us < 30000 ? 1 : us < 50000 ? 2 : us < 100000 ? 3 : 4]++;
     if (!ok) { wbad += n; if (++row > 5) why = (char *)"Карта не принимает запись"; } else row = 0;
     tail = tail + n; done += n; X.fnow = (head - tail) * CH;
   }
@@ -398,7 +410,10 @@ static bool record(void)
   rep("Потеряно посылок: в DSO %u (сам насчитал %u), в ESP %u", UU(gaps), UU(lost), UU(drop));
   rep("Буфер: максимум %u из %u КБ, больше половины %u раз, до отказа %u раз", UU(fmax / 1024), UU(buf / 1024), UU(half), UU(held));
   rep("Карта: скорость %u КБ/с, самая долгая запись %u мс, дольше 50 мс %u раз, ошибок %u, не записано %u", bt ? UU((uint64_t)done * CH * 1000 / bt) : 0, UU(pmax / 1000), UU(p50), UU(werr), UU(wbad));
+  rep("Записи по длительности: до 20 мс %u, до 30 %u, до 50 %u, до 100 %u, дольше %u", UU(hist[0]), UU(hist[1]), UU(hist[2]), UU(hist[3]), UU(hist[4]));
+  { char q[250]; int k = 0; for (uint32_t i = 0; i <= mi && k < 240; i++) k += snprintf(q + k, sizeof q - k, " %u", mpk[i]); rep("Буфер по минутам, КБ:%s", q); }
   if (cerr[0]) rep("%s", cerr);
+  if (curJob == TJ_AUTO) { KEEP.lost += (gaps + drop) * FR_DATA / 1000; KEEP.buf = buf / 1024; if (fmax / 1024 > KEEP.fmax) KEEP.fmax = fmax / 1024; if (pmax / 1000 > KEEP.pmax) KEEP.pmax = pmax / 1000; }
   tl(3, "Буфер: максимум %u из %u КБ", UU(fmax / 1024), UU(buf / 1024));
   tl(1, "Записано %u из %u МБ", UU((uint64_t)done * CH / 1000000), UU((uint64_t)total * CH / 1000000));
   tl(4, "Самая долгая запись %u мс", UU(pmax / 1000));
@@ -549,32 +564,83 @@ static bool job_del(void)
   if (x) return recf(x == FR_DENIED ? "Папка не пустая или файл защищён" : "Не удаляется (код %d)", x);
   return true;
 }
-/* всё подряд; если всё хорошо, в конце одна сводка */
-static bool all(void)
+/* ---------- автотест: выбранные тесты подряд, без кнопок ---------- */
+enum { AT_WIRES, AT_SPEED, AT_REC, AT_VER, AT_N };
+static const char *const atName[AT_N] = { "Провода", "Скорость карты", "Запись", "Проверка файла" };
+static uint8_t atMask = 15, atReps = 1;
+static bool resume;                           /* продолжаем после перезапуска ESP */
+static uint32_t at_est(void)                  /* сколько примерно займёт, секунд */
 {
-  static char a[3][160];
-  tclr("Все тесты"); mem_ready(TJ_ALL);
-  if (!wires()) return false;
-  memcpy(a[0], T.ln[9], 160);
-  if (!record()) return false;
-  memcpy(a[1], T.ln[3], 160); memcpy(a[2], T.ln[4], 160);
-  if (!verify()) return false;
-  tclr("Все тесты прошли");
-  tl(0, "%s", a[0]); tl(2, "\1Запись %u мин: без потерь", UU(recSec / 60)); tl(3, "%s", a[1]); tl(4, "%s", a[2]);
-  tl(6, "\1Файл: каждый байт совпал"); tl(8, "Подробно: Отчёты, файл OTCHET.TXT");
-  return true;
+  uint32_t t = 0;
+  if (atMask & 1 << AT_WIRES) t += 35;
+  if (atMask & 1 << AT_SPEED) t += 130;
+  if (atMask & 1 << AT_REC) t += recSec + 8;
+  if (atMask & 1 << AT_VER) t += recSec * 55 / 100 + 5;
+  return t * atReps;
+}
+static bool autotest(void)
+{
+  uint32_t t0 = millis(); bool all_ok = true;
+  if (!resume) { memset((void *)&KEEP, 0, sizeof KEEP); KEEP.mask = atMask; KEEP.reps = atReps; }
+  esp_ota_mark_app_valid_cancel_rollback();
+  tclr("Автотест"); keep_set(TJ_AUTO); mem_ready(); keep_set(TJ_AUTO);
+  if (!KEEP.hdr) {
+    KEEP.hdr = 1; rep_head("АВТОТЕСТ");
+    rep("ESP " FW_VER ", сборка %.8s, мост DSO %u", myMd5, UU(M.ver));
+    rep("План: %s%s%s%sповторов %u, запись %u мин", KEEP.mask & 1 ? "провода, " : "", KEEP.mask & 2 ? "скорость карты, " : "", KEEP.mask & 4 ? "запись, " : "", KEEP.mask & 8 ? "проверка файла, " : "", UU(KEEP.reps), UU(recSec / 60));
+  }
+  rep("Память: свободно %u КБ, буфер %u КБ", UU(ESP.getFreeHeap() / 1024), UU(cN * CH / 1024));
+  if (resume && esp_reset_reason() != ESP_RST_SW) {
+    KEEP.boots++;
+    int r = esp_reset_reason();
+    rep("ВНИМАНИЕ: ESP перезапустилась сама, причина %s. Этот тест начинаю заново", r == ESP_RST_BROWNOUT ? "просадка питания" : r == ESP_RST_PANIC ? "сбой программы" : "зависание");
+  }
+  while (KEEP.rep < KEEP.reps && !T.stop && KEEP.boots < 5) {
+    int k = KEEP.step;
+    if (KEEP.mask >> k & 1) {
+      if (KEEP.reps > 1) { snprintf(tpre, sizeof tpre, "%u/%u ", UU(KEEP.rep + 1), UU(KEEP.reps)); if (!(KEEP.mask & ((1u << k) - 1))) { rep("%s", ""); rep("--- Повтор %u из %u ---", UU(KEEP.rep + 1), UU(KEEP.reps)); } }
+      bool ok = k == AT_WIRES ? wires() : k == AT_SPEED ? job_speed() : k == AT_REC ? record() : verify();
+      if (T.stop) break;
+      if (ok) KEEP.good[k]++; else KEEP.bad[k]++;
+      if (!card) card_ready();
+      rep_save();
+      for (int i = 0; i < 30 && !T.stop; i++) delay(100);      /* успеть увидеть итог на экране */
+    }
+    KEEP.sec += (millis() - t0) / 1000; t0 = millis();
+    if (++KEEP.step >= AT_N) { KEEP.step = 0; KEEP.rep++; }
+    keep_set(TJ_AUTO);
+  }
+  tpre[0] = 0; KEEP.magic = 0;
+  uint32_t done = KEEP.rep, m = (KEEP.sec + (millis() - t0) / 1000 + 30) / 60; int l = 0;
+  tclr("Автотест: итог"); rep_head("АВТОТЕСТ, ИТОГ");
+  tl(l++, "Повторов %u из %u, прошло %u мин", UU(done), UU(KEEP.reps), UU(m)); rep("Повторов %u из %u, прошло %u мин", UU(done), UU(KEEP.reps), UU(m));
+  for (int k = 0; k < AT_N; k++) if (KEEP.mask >> k & 1) {
+    uint32_t g = KEEP.good[k], n = g + KEEP.bad[k];
+    if (KEEP.bad[k] || !n) all_ok = false;
+    tl(l++, "%c%s: прошло %u из %u", KEEP.bad[k] || !n ? 2 : 1, atName[k], UU(g), UU(n)); rep("%s: прошло %u из %u", atName[k], UU(g), UU(n));
+  }
+  if (KEEP.buf) {
+    tl(l++, "%cПотеряно всего %u КБ", KEEP.lost ? 2 : 1, UU(KEEP.lost)); rep("Потеряно всего %u КБ", UU(KEEP.lost));
+    tl(l++, "Буфер: максимум %u из %u КБ", UU(KEEP.fmax), UU(KEEP.buf)); rep("Буфер: максимум %u из %u КБ", UU(KEEP.fmax), UU(KEEP.buf));
+    tl(l++, "Самая долгая запись %u мс", UU(KEEP.pmax)); rep("Самая долгая запись %u мс", UU(KEEP.pmax));
+  }
+  if (KEEP.boots) { all_ok = false; rep("ESP перезапускалась сама %u раз", UU(KEEP.boots)); }
+  if (T.stop) { rep("Остановлено вручную"); return false; }
+  tl(8, KEEP.boots ? "\2ESP сама перезапускалась, смотри отчёт" : all_ok ? "\1Всё прошло" : "\2Есть ошибки, смотри отчёт");
+  rep("Итог: %s", all_ok ? "хорошо, всё прошло" : "не прошло");
+  return all_ok;
 }
 static void tst_loop(void *)
 {
   for (;;) {
     while (!T.job) ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
-    int j = T.job; T.job = TJ_NONE;
+    int j = T.job; T.job = TJ_NONE; curJob = j;
     bool ok = false;
     switch (j) {
       case TJ_WIRES:  ok = wires(); break;
       case TJ_REC:    ok = record(); break;
       case TJ_VER:    ok = verify(); break;
-      case TJ_ALL:    ok = all(); break;
+      case TJ_AUTO:   ok = autotest(); break;
       case TJ_CARD:   ok = job_card(false); break;
       case TJ_SPEED:  ok = job_speed(); break;
       case TJ_FORMAT: ok = job_format(); break;
@@ -583,7 +649,7 @@ static void tst_loop(void *)
     }
     if (T.stop) tl(8, "\3Остановлено");
     rep_save();
-    fresh = false; if (wifiBack) { wifiBack = false; wifiWant = true; }
+    fresh = resume = false; KEEP.magic = 0; tpre[0] = 0; if (wifiBack) { wifiBack = false; wifiWant = true; }
     T.ok = T.stop ? 3 : ok ? 1 : 2;
     T.run = 0;
   }
@@ -601,9 +667,12 @@ static void tst_init(void)
   if (spd >= NSPD) spd = -1;
   if (prefs.getBytes("tpin", tpin, 3) != 3) { tpin[0] = 5; tpin[1] = 18; tpin[2] = 19; spd = -1; }
   recSec = prefs.getInt("sec", 600);
-  if (KEEP.magic == RTMAGIC && esp_reset_reason() == ESP_RST_SW && (KEEP.job == TJ_REC || KEEP.job == TJ_ALL)) {
-    recSec = KEEP.sec; wifiBack = KEEP.wifi; fresh = true; T.run = 1; T.job = KEEP.job; tclr("Продолжаю");
-  }
-  KEEP.magic = 0;
+  atMask = prefs.getInt("am", 15); atReps = prefs.getInt("ar", 1);
+  int r = esp_reset_reason();
+  bool live = KEEP.magic == RTMAGIC && KEEP.chk == (KEEP.job ^ KEEP.sec_ ^ KEEP.rep << 8 ^ KEEP.step << 16 ^ 0x5A17C0DEu);
+  bool self = r == ESP_RST_PANIC || r == ESP_RST_INT_WDT || r == ESP_RST_TASK_WDT || r == ESP_RST_WDT || r == ESP_RST_BROWNOUT;
+  if (live && ((r == ESP_RST_SW && (KEEP.job == TJ_REC || KEEP.job == TJ_AUTO)) || (self && KEEP.job == TJ_AUTO))) {
+    recSec = KEEP.sec_; wifiBack = KEEP.wifi; fresh = true; resume = KEEP.job == TJ_AUTO; tclr("Продолжаю"); T.run = 1; T.job = KEEP.job;
+  } else KEEP.magic = 0;
   xTaskCreatePinnedToCore(tst_loop, "test", 8192, NULL, 4, &tstTask, 1);
 }

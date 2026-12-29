@@ -202,9 +202,36 @@ static int keys_test(void)
   return 0;
 }
 /* ---------- меню «Тесты» ---------- */
+static void rec_next(void)
+{
+  static const uint16_t v[] = { 60, 180, 600, 1800, 3600 }; int i = 0;
+  while (i < 5 && v[i] != recSec) i++;
+  recSec = v[(i + 1) % 5]; prefs.putInt("sec", recSec);
+}
+static const char *n_auto(int i, char *b, int n)
+{
+  uint32_t m = (at_est() + 59) / 60;
+  if (i == 0) { if (m >= 60) snprintf(b, n, "Запустить, займёт %u ч %u мин", UU(m / 60), UU(m % 60)); else snprintf(b, n, "Запустить, займёт %u мин", UU(m)); }
+  else if (i <= AT_N) snprintf(b, n, "[%c] %s", atMask >> (i - 1) & 1 ? 'x' : ' ', atName[i - 1]);
+  else if (i == AT_N + 1) snprintf(b, n, "Время записи: %u мин", UU(recSec / 60));
+  else snprintf(b, n, "Повторить, раз: %u", atReps);
+  return b;
+}
+static int automenu(void)
+{
+  int at = 0;
+  for (;;) {
+    int r = menu("Автотест", AT_N + 3, n_auto, &at);
+    if (r < 0) return r == -2 ? r : 0;
+    if (!r) { if (!atMask) { if (say_screen("Автотест", "Отметь хотя бы один тест", CL_YELLOW)) return -2; continue; } return run_test(TJ_AUTO); }
+    if (r <= AT_N) { atMask ^= 1 << (r - 1); prefs.putInt("am", atMask); }
+    else if (r == AT_N + 1) rec_next();
+    else { static const uint8_t v[] = { 1, 2, 3, 5, 10, 20 }; int i = 0; while (i < 6 && v[i] != atReps) i++; atReps = v[(i + 1) % 6]; prefs.putInt("ar", atReps); }
+  }
+}
 static const char *n_tests(int i, char *b, int n)
 {
-  static const char *t[6] = { "Все тесты подряд", "Провода", "Экран и кнопки", "Запись с DSO на карту", "Проверка файла" };
+  static const char *t[5] = { "Автотест, без кнопок", "Провода", "Экран и кнопки", "Запись с DSO на карту", "Проверка файла" };
   if (i < 5) return t[i];
   snprintf(b, n, "Время записи: %u мин", UU(recSec / 60)); return b;
 }
@@ -215,12 +242,12 @@ static int tests(void)
     int r = menu("Тесты", 6, n_tests, &at);
     if (r < 0) return r;
     int e = 0;
-    if (r == 0) { e = keys_test(); if (!e) e = run_test(TJ_ALL); }
+    if (r == 0) e = automenu();
     if (r == 1) e = run_test(TJ_WIRES);
     if (r == 2) e = keys_test();
     if (r == 3) e = run_test(TJ_REC);
     if (r == 4) e = run_test(TJ_VER);
-    if (r == 5) { static const uint16_t v[] = { 60, 180, 600, 1800, 3600 }; int i = 0; while (i < 5 && v[i] != recSec) i++; recSec = v[(i + 1) % 5]; prefs.putInt("sec", recSec); }
+    if (r == 5) rec_next();
     if (e == -2) return e;
   }
 }

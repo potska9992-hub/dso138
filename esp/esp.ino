@@ -804,7 +804,7 @@ static const char index_html[] =
   "<div class=\"b\"><h2>Переменные вживую</h2><div id=\"vl\"></div><div class=\"w3\"><input id=\"va\" placeholder=\"0x20000000\"><select id=\"vt\"><option value=\"u32\">u32</option><option value=\"i32\">i32</option><option value=\"u16\">u16</option><option value=\"i16\">i16</option><option value=\"u8\">u8</option><option value=\"f32\">float</option></select><input id=\"vn\" placeholder=\"имя\"></div><button class=\"q\" id=\"vb\">Добавить</button></div></div>\n"
   "<div id=\"tc\" class=\"two\" style=\"display:none\"><div class=\"b\"><h2>Домашний Wi-Fi</h2><div id=\"ws\"></div><div id=\"wl\"></div><button class=\"q\" id=\"sc\">Найти сети</button><div id=\"sl\"></div>\n"
   "<div id=\"wp\" style=\"display:none\"><label id=\"wn\"></label><input id=\"pw\" type=\"text\" autocomplete=\"off\" autocapitalize=\"off\" placeholder=\"Пароль сети\"><button id=\"wc\">Подключить</button></div><div id=\"wa\" style=\"margin-top:8px\"></div></div>\n"
-  "<div class=\"b\"><h2>Прошивка ESP</h2><div id=\"ge\" class=\"m\"></div><button class=\"q\" id=\"ck\">Проверить обновление</button><button id=\"ot\">Обновить ESP</button></div></div>\n"
+  "<div class=\"b\"><h2>Прошивка ESP</h2><div id=\"ge\" class=\"m\"></div><button class=\"q\" id=\"ck\">Проверить обновление</button><button id=\"ot\">Обновить ESP</button></div><div class=\"b\"><h2>Отчёт тестов</h2><div class=\"m\">Файл OTCHET.TXT с карты памяти</div><button onclick=\"location.href='/otchet?f=1'\">Скачать отчёт</button></div></div>\n"
   "<script>\n"
   "const $=i=>document.getElementById(i),J={con:1,flash:2,ver:4,erase:5,unl:6,check:10,dso:11,ota:12,list:13};let S=null,tab='a',fail=0,F=null,pick=null,live=0,lock=0,build='',wasB=0,V=[];\n"
   "try{V=JSON.parse(localStorage.v||'[]')}catch(e){}\n"
@@ -1032,7 +1032,22 @@ static esp_err_t h_mem(httpd_req_t *r)
 }
 
 /* отчёт тестов, что сейчас в памяти ESP; полный лежит на карте в OTCHET.TXT */
-static esp_err_t h_rep(httpd_req_t *r) { return text(r, rpn ? rp : "Отчётов пока нет"); }
+static esp_err_t h_rep(httpd_req_t *r)
+{
+  if (!num(r, "f", 0)) return text(r, rpn ? rp : "Отчётов пока нет");
+  if (T.run || busy) { httpd_resp_set_status(r, "503 Busy"); return text(r, "Идёт тест, подожди"); }
+  T.run = 1;                                   /* карту на это время больше никто не тронет */
+  esp_err_t e = ESP_OK; uint8_t *b = (uint8_t *)malloc(2048);
+  if (b && card_ready() && !f_open(&fil, FREP, FA_READ)) {
+    raw_(r, "otchet.txt"); httpd_resp_set_type(r, "text/plain; charset=utf-8");
+    UINT n;
+    while (!e && !f_read(&fil, b, 2048, &n) && n) e = httpd_resp_send_chunk(r, (char *)b, n);
+    f_close(&fil);
+    if (!e) e = httpd_resp_send_chunk(r, NULL, 0);
+  } else e = text(r, rpn ? rp : "На карте отчёта нет");
+  free(b); umnt(); T.run = 0;                  /* память нужна Wi-Fi */
+  return e;
+}
 static httpd_handle_t web;
 static void web_start(void)
 {
