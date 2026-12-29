@@ -2,10 +2,10 @@
 #undef free
 static int64_t esp_timer_get_time(){timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return t.tv_sec*1000000LL+t.tv_nsec/1000;}
 static uint32_t esp_random(){return rand()*2u+1;}
-static size_t HEAP=130000;static std::map<void*,size_t>hm;static pthread_mutex_t hmu=PTHREAD_MUTEX_INITIALIZER;
+size_t HEAP=205000;static std::map<void*,size_t>hm;static pthread_mutex_t hmu=PTHREAD_MUTEX_INITIALIZER;
 #define MALLOC_CAP_DMA 1
 static size_t heap_caps_get_free_size(int){return HEAP;}
-static void*heap_caps_malloc(size_t n,int){pthread_mutex_lock(&hmu);void*p=0;if(n<=HEAP){p=malloc(n);hm[p]=n;HEAP-=n;}pthread_mutex_unlock(&hmu);return p;}
+static size_t heap_caps_get_largest_free_block(int){return HEAP;}static void*heap_caps_malloc(size_t n,int){pthread_mutex_lock(&hmu);void*p=0;if(n<=HEAP){p=malloc(n);hm[p]=n;HEAP-=n;}pthread_mutex_unlock(&hmu);return p;}
 static void hfree(void*p){pthread_mutex_lock(&hmu);if(hm.count(p)){HEAP+=hm[p];hm.erase(p);}pthread_mutex_unlock(&hmu);free(p);}
 #define heap_caps_free hfree
 #define ESP_ERR_INVALID_CRC 0x109
@@ -37,7 +37,7 @@ static int esp_vfs_fat_sdspi_mount(const char*,sdmmc_host_t*h,void*,void*,sdmmc_
 static void esp_vfs_fat_sdcard_unmount(const char*,sdmmc_card_t*){f_mount(0,"0:",0);}
 typedef int sdspi_dev_handle_t;static int sdspi_host_init(){return 0;}static int sdspi_host_init_device(void*,int*h){*h=1;return 0;}static int sdspi_host_remove_device(int){return 0;}static int sdspi_host_deinit(){return 0;}
 static int ff_diskio_get_drive(BYTE*d){*d=0;return 0;}static void ff_diskio_register_sdmmc(int,sdmmc_card_t*k){k->csd.capacity=CAP;}static void ff_diskio_unregister(int){}
-static void card_init(int mb){CAP=mb*2048;img=fopen("card.img","w+");ftruncate(fileno(img),CAP*512L);static uint8_t w[65536];MKFS_PARM m={FM_FAT32,2,0,0,2048};int e=f_mkfs("0:",&m,w,sizeof w);FATFS f;FIL x;UINT n;f_mount(&f,"0:",1);const char*nm[]={"FOTO1.JPG","README.TXT","MUSIC.MP3"};for(int i=0;i<3;i++){f_open(&x,(std::string("0:/")+nm[i]).c_str(),FA_WRITE|FA_CREATE_ALWAYS);for(int k=0;k<=i*5;k++)f_write(&x,w,60000,&n);f_close(&x);}f_mkdir("0:/PAPKA");f_mount(0,"0:",0);printf("mkfs %d\n",e);}
+static void card_init(int mb){CAP=mb*2048;if(getenv("RST")){img=fopen("card.img","r+");return;}img=fopen("card.img","w+");ftruncate(fileno(img),CAP*512L);static uint8_t w[65536];MKFS_PARM m={FM_FAT32,2,0,0,2048};int e=f_mkfs("0:",&m,w,sizeof w);FATFS f;FIL x;UINT n;f_mount(&f,"0:",1);const char*nm[]={"FOTO1.JPG","README.TXT","MUSIC.MP3"};for(int i=0;i<3;i++){f_open(&x,(std::string("0:/")+nm[i]).c_str(),FA_WRITE|FA_CREATE_ALWAYS);for(int k=0;k<=i*5;k++)f_write(&x,w,60000,&n);f_close(&x);}f_mkdir("0:/PAPKA");f_mount(0,"0:",0);printf("mkfs %d\n",e);}
 /* ответы карты на медленные команды ножками */
 static int lv[40];static uint8_t sh_,osh=0xFF,osn=0xFF;static int bits,cnt_;static uint8_t c6[6];static int cn_=-1;static uint8_t oq[16];static int ol;static bool spi_;static int acmd;
 static void byte_in(uint8_t b){osn=0xFF;if(ol){osn=oq[0];memmove(oq,oq+1,--ol);}else if(cn_<0&&(b&0xC0)==0x40){cn_=0;}

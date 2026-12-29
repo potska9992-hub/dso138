@@ -44,7 +44,7 @@
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 
-#define FW_VER "1.1"
+#define FW_VER "1.2"
 #define GH "https://raw.githubusercontent.com/potska9992-hub/dso138/firmware/"
 #define AP_NAME "DSO-ESP"
 #define AP_PASS "88888888"
@@ -68,7 +68,7 @@ typedef struct {          /* что узнали о чипе */
 } chip_t;
 typedef bool (*sink_t)(uint32_t off, const uint8_t *b, uint32_t n);
 typedef struct { char ver[16], md5[36], date[20], about[120]; uint32_t size; } gh_t;
-#define NFW 12
+#define NFW 8
 enum { J_NONE, J_CONNECT, J_FLASH, J_FREE, J_VERIFY, J_ERASE, J_UNLOCK, J_RESET, J_HALT, J_RUN, J_CHECK, J_DSO, J_OTA, J_LIST };
 
 static chip_t  chip;
@@ -546,10 +546,16 @@ static bool fetch(const char *path, sink_t f, uint32_t *got)
   esp_http_client_config_t c;
   memset(&c, 0, sizeof c);
   c.url = url; c.crt_bundle_attach = esp_crt_bundle_attach; c.timeout_ms = 15000; c.buffer_size = 2048;
-  esp_http_client_handle_t h = esp_http_client_init(&c);
-  if (!h) return fail("Не хватило памяти для связи с GitHub");
+  esp_http_client_handle_t h = NULL;
   bool ok = false; *got = 0;
-  if (esp_http_client_open(h, 0)) fail("Нет связи с GitHub. Проверь, есть ли в сети интернет");
+  esp_err_t e = ESP_FAIL;
+  for (int k = 0; k < 3 && e; k++) {           /* сразу после входа в сеть первая попытка бывает неудачной */
+    if (h) { esp_http_client_cleanup(h); delay(1500); }
+    h = esp_http_client_init(&c);
+    if (!h) return fail("Не хватило памяти для связи с GitHub");
+    e = esp_http_client_open(h, 0);
+  }
+  if (e) fail("Нет связи с GitHub: %s. Свободно памяти %u КБ, кусок %u КБ", esp_err_to_name(e), (unsigned)(ESP.getFreeHeap() / 1024), (unsigned)(ESP.getMaxAllocHeap() / 1024));
   else {
     esp_http_client_fetch_headers(h);
     int st = esp_http_client_get_status_code(h);
@@ -670,6 +676,7 @@ static bool do_ota(void)
   return true;
 }
 
+static volatile bool wifiWant = false, wifiOn = false;   /* включает и выключает loop() */
 #include "most.h"
 #include "most_bin.h"
 #include "link.h"
@@ -1044,6 +1051,7 @@ static void web_start(void)
 #include "ui.h"
 static void wifi_on(void)
 {
+  pool_free(); umnt();                         /* память нужна Wi-Fi и связи с GitHub */
   WiFi.persistent(false);
   WiFi.setAutoReconnect(false);
   WiFi.mode(WIFI_AP_STA);
@@ -1058,7 +1066,9 @@ static void wifi_off(void)
   MDNS.end();
   WiFi.disconnect(false); delay(50);
   WiFi.mode(WIFI_OFF);
-  addSt = 0; wifiOn = false;
+  addSt = 0;
+  pool_alloc(POOLRES);
+  wifiOn = false;
 }
 void setup()
 {
@@ -1071,7 +1081,8 @@ void setup()
   snprintf(myMd5, sizeof myMd5, "%s", ESP.getSketchMD5().c_str());
   swdLock = xSemaphoreCreateMutex();
   xTaskCreatePinnedToCore(worker, "work", 10240, NULL, 3, &work, 1);
-  wifi_on();
+  setenv("TZ", "EET-2EEST,M3.5.0/3,M10.5.0/4", 1); tzset();
+  pool_alloc(POOLRES + 18000);                 /* пока память не раздроблена; 18 КБ на задачи ниже */
   tst_init();
   xTaskCreatePinnedToCore(ui_loop, "ui", 8192, NULL, 2, NULL, 0);
 }
@@ -1080,7 +1091,7 @@ void loop()
   static bool valid = false; static uint32_t boot = 0;
   if (digitalRead(PIN_BOOT)) boot = 0; else if (!boot) boot = millis(); else if (millis() - boot > 3000) wifiWant = true;
   if (dsoGone) wifiWant = true;                /* DSO молчит: страница нужна, чтобы его прошить */
-  if (wifiWant != wifiOn) { if (wifiWant) wifi_on(); else if (!busy) wifi_off(); }
+  if (wifiWant && !wifiOn) { if (!T.run) wifi_on(); } else if (!wifiWant && wifiOn && !busy) wifi_off();
   if (wifiOn) wifi_loop();
   if (!valid && millis() > 15000) { valid = true; esp_ota_mark_app_valid_cancel_rollback(); }
   digitalWrite(PIN_LED, busy || T.run ? millis() / 100 % 2 : WiFi.status() == WL_CONNECTED ? millis() % 2000 < 60 : wifiOn ? millis() % 1000 < 500 : millis() % 3000 < 60);

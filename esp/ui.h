@@ -1,7 +1,7 @@
 /* Меню на экране DSO. Всё рисует ESP короткими командами, DSO только показывает и сообщает о кнопках */
 #pragma once
 enum { K_NONE = 0, K_REDRAW = 0x1000, K_LOST = 0x2000 };
-static volatile bool wifiWant = true, wifiOn = false, dsoGone = false;
+static volatile bool dsoGone = false;
 static uint32_t ob[200]; static int on_;       /* накопленные команды */
 static uint32_t uEpoch, uEv, uMs, uMsAt; static bool uUp;
 
@@ -55,7 +55,7 @@ static void u_wifi(bool force)                 /* состояние Wi-Fi в п
   static const char *n[3] = { "         ", "    Wi-Fi", "Wi-Fi дом" }; static const int c[3] = { CL_GRAY, CL_YELLOW, CL_GREEN };
   u_text(240, 3, n[s], c[s], CL_BLUE, 9, 9);
 }
-static void u_foot(const char *t) { u_fill(0, 218, 320, 1, CL_DARK); u_text(8, 222, t, CL_GRAY, CL_BLACK, 38, 38); }
+static void u_foot(const char *t) { u_fill(0, 218, 320, 1, CL_DARK); u_text(8, 222, t, CL_FOOT, CL_BLACK, 38, 38); }
 static void u_clear(const char *t, const char *f) { u_fill(0, 22, 320, 218, CL_BLACK); u_head(t); u_wifi(true); u_foot(f); }
 #define MOVE "+ - выбор   OK войти   SEL назад"
 #define ROWS 10
@@ -173,11 +173,11 @@ static int keys_test(void)
       tf = millis(); ph++;
       uint8_t c[152 * 2];
       for (int h = 0; h < 2; h++) {
-        for (int i = 0; i < 152; i++) { int x = i + h * 152 + ph * 3, a = 33 + sinT(x) * 30 / 100, b = 33 + sinT(x + 1) * 30 / 100; if (a > b) { int t = a; a = b; b = t; } c[i * 2] = a; c[i * 2 + 1] = b + 1; }
-        uint32_t *p = u_get(4 + 76); p[0] = OP_COLS | 80 << 8 | 152u << 16; p[1] = (8 + h * 152) | 142 << 16; p[2] = 66; p[3] = CL_GREEN; memcpy(p + 4, c, 304);
+        for (int i = 0; i < 152; i++) { int x = i + h * 152 + ph * 3, a = 27 + sinT(x) * 25 / 100, b = 27 + sinT(x + 1) * 25 / 100; if (a > b) { int t = a; a = b; b = t; } c[i * 2] = a; c[i * 2 + 1] = b + 1; }
+        uint32_t *p = u_get(4 + 76); p[0] = OP_COLS | 80 << 8 | 152u << 16; p[1] = (8 + h * 152) | 137 << 16; p[2] = 56; p[3] = CL_GREEN; memcpy(p + 4, c, 304);
       }
       u_flush(); fr++;
-      if (millis() - t0 > 1000) { fps = fr * 1000 / (millis() - t0); fr = 0; t0 = millis(); char b[60]; snprintf(b, sizeof b, "Кадров в секунду: %u", UU(fps)); u_text(8, 192, b, CL_CYAN, 0, 38, 38); }
+      if (millis() - t0 > 1000) { fps = fr * 1000 / (millis() - t0); fr = 0; t0 = millis(); char b[60]; snprintf(b, sizeof b, "Кадров в секунду: %u", UU(fps)); u_text(8, 197, b, CL_CYAN, 0, 38, 38); }
     }
     int k = u_key(5);
     if (k == K_LOST) return -2;
@@ -220,7 +220,7 @@ static int tests(void)
     if (r == 2) e = keys_test();
     if (r == 3) e = run_test(TJ_REC);
     if (r == 4) e = run_test(TJ_VER);
-    if (r == 5) { static const uint16_t v[] = { 60, 180, 600, 1800, 3600 }; int i = 0; while (i < 5 && v[i] != recSec) i++; recSec = v[(i + 1) % 5]; }
+    if (r == 5) { static const uint16_t v[] = { 60, 180, 600, 1800, 3600 }; int i = 0; while (i < 5 && v[i] != recSec) i++; recSec = v[(i + 1) % 5]; prefs.putInt("sec", recSec); }
     if (e == -2) return e;
   }
 }
@@ -296,6 +296,7 @@ static int need_net(void)                      /* 1 сеть есть, 0 нет,
     if (ISK(k, KEY_SEL)) return 0;
     if (millis() - t0 > 45000) return say_screen("Прошивки", "Домашний Wi-Fi не отвечает. Проверь, что роутер включён", CL_RED);
   }
+  if (millis() - t0 > 100) for (int i = 0; i < 15; i++) if (u_key(100) == K_LOST) return -2;   /* только вошли в сеть: дать ей опомниться */
   return 1;
 }
 static const char *n_fw(int i, char *b, int n)
@@ -336,14 +337,15 @@ static const char *n_wifi(int i, char *b, int n)
     case 1: if (wifiOn) snprintf(b, n, "Сеть " AP_NAME ", пароль " AP_PASS); else snprintf(b, n, "Сейчас всё выключено"); return b;
     case 2: if (wifiOn) return "Страница 192.168.4.1"; return "";
     case 3: if (!wifiOn) return ""; if (on) snprintf(b, n, "Дом: %s", WiFi.SSID().c_str()); else snprintf(b, n, nnet ? "Дом: подключаюсь" : "Дом: сеть не записана"); return b;
-    default: if (on) snprintf(b, n, "Страница %s", WiFi.localIP().toString().c_str()); return b;
+    case 4: if (on) snprintf(b, n, "Страница %s", WiFi.localIP().toString().c_str()); return b;
+    default: snprintf(b, n, "Память %u КБ, кусок %u, буфер %u", UU(ESP.getFreeHeap() / 1024), UU(heap_caps_get_largest_free_block(MALLOC_CAP_DMA) / 1024), UU(cN * CH / 1024)); return b;
   }
 }
 static int wifimenu(void)
 {
   int at = 0;
   for (;;) {
-    int r = menu("Wi-Fi", 5, n_wifi, &at);
+    int r = menu("Wi-Fi", 6, n_wifi, &at);
     if (r < 0) return r;
     if (r) continue;
     wifiWant = !wifiWant;
@@ -358,18 +360,19 @@ static int report(void)
   if (!rpn) return say_screen("Отчёты", "Отчётов пока нет. Запусти любой тест", CL_WHITE);
   int n = 0, o = 0, l = 0; static uint16_t at[400];
   const char *s = rp;                          /* разбить на экранные строки по 38 знаков */
-  while (*s && n < 400) {
-    at[n++] = s - rp; int c = 0;
+  while (*s && n < 400) {                      /* перенос по словам */
+    at[n++] = s - rp; int c = 0; const char *sp = NULL;
     if (n == 400) { memmove(at, at + 100, 300 * sizeof at[0]); n = 300; }
-    while (*s && *s != '\n' && !((*s & 0xC0) != 0x80 && c++ == 38)) s++;
-    if (*s == '\n') s++;
+    while (*s && *s != '\n' && !((*s & 0xC0) != 0x80 && c++ == 38)) { if (*s == ' ') sp = s; s++; }
+    if (*s && *s != '\n' && *s != ' ' && sp) s = sp;
+    if (*s) s++;
   }
   o = n > 10 ? n - 10 : 0; bool all = true;
   /* открыть на начале последнего отчёта */
   for (int i = n - 1; i >= 0; i--) if (!strncmp(rp + at[i], "===", 3)) { if (i < o) o = i; break; }
   for (;;) {
     if (all) { u_clear("Отчёты", "+ - листать   SEL назад"); all = false; l = -1; }
-    if (l != o) { l = o; for (int i = 0; i < 10; i++) { char t[160] = ""; if (o + i < n) { const char *q = rp + at[o + i]; int c = 0, k = 0; while (q[k] && q[k] != '\n' && k < 158 && !((q[k] & 0xC0) != 0x80 && c++ == 38)) k++; memcpy(t, q, k); t[k] = 0; } u_text(8, 28 + i * 18, t, !strncmp(t, "===", 3) ? CL_YELLOW : !strncmp(t, "Итог", 8) ? CL_GREEN : CL_WHITE, 0, 38, 38); } }
+    if (l != o) { l = o; for (int i = 0; i < 10; i++) { char t[160] = ""; if (o + i < n) { const char *q = rp + at[o + i]; int k = 0, z = (o + i + 1 < n ? at[o + i + 1] : rpn) - at[o + i]; while (k < z && k < 158 && q[k] != '\n') k++; memcpy(t, q, k); t[k] = 0; } u_text(8, 28 + i * 18, t, !strncmp(t, "===", 3) ? CL_YELLOW : !strncmp(t, "Итог: хорошо", 21) ? CL_GREEN : !strncmp(t, "Итог", 8) ? CL_RED : CL_WHITE, 0, 38, 38); } }
     int k = u_key(200);
     if (k == K_LOST) return -2; if (k == K_REDRAW) { all = true; continue; }
     if (ISR_(k, KEY_INC)) o = o > 5 ? o - 5 : 0;
@@ -398,9 +401,11 @@ static void main_menu(void)                    /* до потери связи �
 }
 static void ui_loop(void *)
 {
-  uint32_t seen = millis(), hold = 0, stuck = 0, lastMs = 0;
+  uint32_t seen = millis(), hold = 0, stuck = 0, lastMs = 0; bool met = false;
   for (;;) {
     int r = lk_poll();
+    if (r == LK_OK) met = true;
+    else if (!met && !T.run && millis() > 10000) { met = true; wifiWant = true; }  /* меню в DSO нет: без страницы не обойтись */
     if (r != LK_NONE) { seen = millis(); dsoGone = false; }
     else if (millis() - seen > 10000) dsoGone = true;           /* DSO молчит: loop() включит Wi-Fi */
     if (r == LK_OK) {

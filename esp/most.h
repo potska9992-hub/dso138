@@ -46,6 +46,7 @@ static inline uint32_t fr_first(uint32_t no, uint32_t seed) { return (no + 1) * 
 #define CL_RED    0x001F
 #define CL_CYAN   0xFFE0
 #define CL_GRAY   0x8410
+#define CL_FOOT   0xC618
 #define CL_DARK   0x4208
 #define CL_BLUE   0xA180
 #define CL_ORANGE 0x053F

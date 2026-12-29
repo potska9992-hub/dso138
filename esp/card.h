@@ -9,7 +9,9 @@
 #define SD_KHZ   20000
 #define CH       8192u        /* кусок буфера */
 #define SPC      (CH / 512)
-#define MAXN     48
+#define MAXN     21           /* буфер до 160 КБ */
+#define POOLRES  40000        /* сколько памяти оставить остальным */
+#define POOLOK   17           /* меньше 128 КБ для записи мало */
 #define FN       "0:/DSOTEST.BIN"
 #define NSTEP 6
 typedef struct { uint8_t st; char t[150]; } step_t;   /* 0 не дошли, 1 ок, 2 ошибка, 3 замечание */
@@ -147,6 +149,31 @@ static esp_err_t mnt(uint32_t khz)
     gpio_pullup_en(G(PIN_MISO));
     return e;
 }
+/* ---------- буфер ---------- */
+static uint8_t *cq[MAXN], *base[MAXN];
+static int cN, nbase;
+static void pool_free(void) { while (nbase) free(base[--nbase]); cN = 0; }
+static void pool_alloc(uint32_t reserve)
+{
+    pool_free();
+    for (uint32_t sz = CH * 4; sz >= CH; sz /= 2)
+        while (cN + sz / CH <= MAXN && heap_caps_get_free_size(MALLOC_CAP_DMA) > reserve + sz) {
+            uint8_t *p = (uint8_t *)heap_caps_malloc(sz, MALLOC_CAP_DMA);
+            if (!p) break;
+            base[nbase++] = p;
+            for (uint32_t o = 0; o < sz; o += CH) cq[cN++] = p + o;
+        }
+}
+
+/* большой кусок для чтения подряд: берём из буфера, если он занят заранее; *n сколько там кусков по 8 КБ */
+static uint8_t *bigb;
+static uint8_t *big_get(int *n)
+{
+    if (cN) { int k = 1; while (k < 4 && k < cN && cq[k] == cq[0] + k * CH) k++; *n = k; return cq[0]; }
+    for (*n = 4; *n; *n /= 2) if ((bigb = (uint8_t *)heap_caps_malloc(*n * CH, MALLOC_CAP_DMA))) return bigb;
+    return NULL;
+}
+static void big_free(void) { if (bigb) heap_caps_free(bigb); bigb = NULL; }
 static bool card_check(uint32_t khz)
 {
     umnt();
@@ -233,22 +260,6 @@ static bool fmt_do(uint32_t khz)
     spi_bus_free(SPI2_HOST);
     return good;
 }
-/* ---------- буфер ---------- */
-static uint8_t *cq[MAXN], *base[MAXN];
-static int cN, nbase;
-static void pool_free(void) { while (nbase) free(base[--nbase]); cN = 0; }
-static void pool_alloc(uint32_t reserve)
-{
-    pool_free();
-    for (uint32_t sz = CH * 4; sz >= CH; sz /= 2)
-        while (cN + sz / CH <= MAXN && heap_caps_get_free_size(MALLOC_CAP_DMA) > reserve + sz) {
-            uint8_t *p = (uint8_t *)heap_caps_malloc(sz, MALLOC_CAP_DMA);
-            if (!p) break;
-            base[nbase++] = p;
-            for (uint32_t o = 0; o < sz; o += CH) cq[cN++] = p + o;
-        }
-}
-
 /* запись с повторами */
 static uint32_t werr;
 static char cerr[120];
