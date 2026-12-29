@@ -52,7 +52,7 @@ static void isr_tim2(void){TIM2->SR=0;if(mode==1)make();}
 #define la1 tl[0]
 #define ld0 ty[1]                          // сейчас на экране: верх и длина
 #define ld1 tl[1]
-static const uint32_t lv_q8[LV_NTB]={878,1755,4389,8777,17554,43886,87771,175543,438857,877714,1755429,4388571,8777143,17554286}; // замеров на столбик x256
+static const uint32_t lv_q8[LV_NTB]={439,878,1755,4389,8777,17554,43886,87771,175543,438857,877714,1755429,4388571,8777143,17554286}; // замеров на столбик x256
 static struct{volatile uint8_t st,on,sweep;volatile uint16_t col;uint8_t low;uint32_t q,acc,left,wait;uint16_t mn,mx,fmn,fmx,lo,hi;}L; // st: 0 ждёт рисования, 1 ищет фронт, 2 набирает
 static uint8_t lv_y(int raw12){int p=(raw12>>2)-512-S.ofs+S.vpos;return clamp(LV_Y+LV_H/2-(p*41>>6),LV_Y,LV_Y+LV_H-1);}
 static void lv_col(void){uint32_t a=L.acc+L.q;L.left=((a>>8)-(L.acc>>8))&0xFFFFFF;L.acc=a;L.mn=4095;L.mx=0;}
@@ -90,7 +90,7 @@ static void lv_show(int on,int tb){
  lcd_fill(LV_X,LV_Y,LV_W+1,LV_H,0);
  for(int i=0;i<LV_W;i++)ld1[i]=0;
  if(!on)return;
- lv_grid(0,LV_W);tb=clamp(tb,0,LV_NTB-1);MX.tb=tb;L.q=lv_q8[tb];L.sweep=tb>=8;L.lo=2000;L.hi=2100;
+ lv_grid(0,LV_W);tb=clamp(tb,0,LV_NTB-1);MX.tb=tb;L.q=lv_q8[tb];L.sweep=tb>=9;L.lo=2000;L.hi=2100;
  __asm volatile("cpsid i");L.on=1;lv_arm();__asm volatile("cpsie i");}
 static void lv_draw(void){
  if(!L.on)return;
@@ -215,7 +215,6 @@ static void rec_init(void){
  MB.clkhz=72000000;MB.ver=2|MV_SCOPE;MB.epoch=1;__asm volatile("dmb");MB.magic=MOST_MAGIC;}
 static void prio(int on){SCB_SHPR3=on?0xF0000000:0;NVIC_IPR(13)=on?0x10:0;NVIC_IPR(11)=on?0x20:0;NVIC_IPR(28)=on?0x40:0;}
 static void menu_run(void){
- if(!esp){static const char e[]="Нет ESP";lcd_fill(14,0,64,16,0);utext(14,0,e,C_ORANGE,0,0);delay_ms(1000);update(D_PANEL);return;}
  if(save_wait){save_wait=0;set_save();}
  probe_end();
  __asm volatile("cpsid i");TIM2->CR1=0;DMA1_1->CCR=0;TIM1->DIER=0;TIM1->CR1=0;DMA_IFCR=0xF;flags=0;cap_delay=cap_start=0;menu=2;__asm volatile("cpsie i");
@@ -239,7 +238,9 @@ static void menu_run(void){
  stream_stop();MB.tail=MB.head;
  MB.ver=2|MV_SCOPE;MB.epoch=MB.epoch+1;menu=0;
  __asm volatile("cpsid i");NVIC_ICER0=1u<<13|1u<<25|1u<<28;TIM1->CR1=0;TIM1->DIER=0;TIM1->SR=0;prio(0);__asm volatile("cpsie i");
+ RCC_APB2RSTR|=0x1000;RCC_APB2RSTR&=~0x1000u;RCC_APB2ENR&=~0x1000u; // пока SPI1 включён, он не даёт TIM3 выводить 1 кГц на PA7
  RCC_APB1ENR|=2;GPIOA->CRL=0xB4834440;GPIOA->ODR=0xFFCF;
+ for(int n=0,i=0;n<30&&i<3000;i++){n=~GPIOB->IDR>>12&15?0:n+1;delay_ms(1);} // кнопку, которой вышли, надо отпустить, иначе меню откроется снова
  cap_init();T=S.tb;
  for(int i=0;i<N;i++){F[i]=W[i]=one(512);tmp[i]=0;}
  pk_i=0;pk_reset();vs=0;vb=F;for(int i=0;i<299;i++)tl[0][i]=tl[1][i]=0;

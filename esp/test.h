@@ -219,7 +219,14 @@ static void rx_close(void)
   gpio_isr_handler_remove((gpio_num_t)tpin[0]);
   rxTask = NULL;
   if (X.dev) { spi_bus_remove_device(X.dev); X.dev = NULL; }
-  if (X.bus) { spi_bus_free(SPI3_HOST); X.bus = false; }
+  if (X.bus) {
+    spi_bus_free(SPI3_HOST); X.bus = false;
+#ifndef SIM
+    DPORT_SET_PERI_REG_MASK(DPORT_PERIP_CLK_EN_REG, DPORT_SPI_DMA_CLK_EN);   /* DMA у карты и у DSO общий, а драйвер, закрывая одного, выключил его обоим */
+#else
+    dma_on = true;
+#endif
+  }
   if (X.fr) { heap_caps_free(X.fr); X.fr = NULL; }
   tp_free();
 }

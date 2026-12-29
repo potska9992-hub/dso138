@@ -16,7 +16,7 @@
 #define THIN 6            // разброс до 6 точек считаем шумом и рисуем среднее
 enum{TB_20US=23,TB_10US=24,TB_MAX=24};
 enum{AUTO,NORM,SING};
-enum{F_TB,F_MODE,F_EDGE,F_ASET,F_LVL,F_HPOS,F_VPOS,F_REC,F_NUM};
+enum{F_TB,F_MODE,F_EDGE,F_ASET,F_LVL,F_REC,F_HPOS,F_VPOS,F_NUM};
 enum{DONE=1,TRIGD=2,HOLD=4,ROLL=8,SINGLE=0x20,STARTED=0x80};
 enum{D_CLEAR=1,D_PANEL=2,D_TRACE=4};
 enum{M_SHOW=1,M_ASET=2};  // S.meas: измерения на экране, автосет
@@ -303,7 +303,7 @@ static void panel(void){
  lcd_bits(311,lm-3,ic_left,7,0,0);
  y=clamp(117-((S.lvl>>2)+S.vpos),17,217);lcd_bits(311,y-3,ic_left,7,focus==F_LVL?C_CYAN:C_PINK,0);lm=y;
  lcd_fill(217,0,22,16,0);lcd_bits(219,1,ic_rec[0],14,esp?C_RED:C_GRID,0);lcd_bits(229,1,ic_rec[1],14,esp&&focus==F_REC?C_WHITE:C_GRID,0);
- if(focus==F_REC)rect(217,0,22,16,C_CYAN);
+ if(esp&&focus==F_REC)rect(217,0,22,16,C_CYAN);
  volts(S.lvl>>2,b,1);lcd_text(240,0,b,C_LRED,0);}
 static void draw(void){
  __asm volatile("cpsid i");int f=dflags;dflags=0;__asm volatile("cpsie i");
@@ -410,9 +410,9 @@ static void step_fast(int d){
  changed();update(D_PANEL);}
 static void key(int k){
  switch(k){
- case K_OK:if(focus==F_REC){menu_run();break;}if(flags&HOLD){__asm volatile("cpsid i");flags&=~HOLD;__asm volatile("cpsie i");capture_start();}else hold();update(D_PANEL);break;
+ case K_OK:if(focus==F_REC){if(esp)menu_run();break;}if(flags&HOLD){__asm volatile("cpsid i");flags&=~HOLD;__asm volatile("cpsie i");capture_start();}else hold();update(D_PANEL);break;
  case K_INC:step(1);break;case K_DEC:step(-1);break;
- case K_SEL:focus=(focus+1)%F_NUM;update(D_PANEL);break;
+ case K_SEL:focus=(focus+1)%F_NUM;if(focus==F_REC&&!esp)focus=F_HPOS;update(D_PANEL);break;
  case K_INCH:step_fast(1);break;case K_DECH:step_fast(-1);break;
  case K_OKH:
   if(focus==F_TB){S.meas^=M_SHOW;mdirty=1;if(!(S.meas&M_SHOW)){lcd_fill(205,20,100,80,0);lcd_fill(15,20,140,70,0);}changed();}
@@ -458,7 +458,7 @@ static int adc_start(ADC*a,uint32_t rst){
  return 2;}
 static int cap_init(void){
  // TIM2 задаёт темп, TIM1 считает точки и ловит триггер на PA8
- TIM1->CR1=0x80;TIM1->SMCR=0x17;TIM1->CCMR1=0x3001;TIM1->CCER=0x11;TIM1->PSC=0;TIM1->ARR=0xFFFF;TIM1->CR1=0x81;
+ TIM1->CR1=0x80;TIM1->SMCR=0x17;TIM1->CCMR1=0x3001;TIM1->CCER=0x11;TIM1->PSC=0;TIM1->ARR=0xFFFF;TIM1->EGR=1;TIM1->SR=0;TIM1->CR1=0x81; // EGR: делитель и предел вступают в силу сразу, после меню в таймере остались чужие
  TIM2->CR1=0x80;TIM2->CR2=0x50;TIM2->CCMR1=0x6000;TIM2->CCER=0x10;TIM2->PSC=8;TIM2->ARR=9;TIM2->CCR2=5;
  int e1=adc_start(ADC1,0x200),e2=adc_start(ADC2,0x400);
  ADC1->CR2=0x160101;                         // внешний запуск от TIM2 включаем только теперь
@@ -484,7 +484,7 @@ int main(void){
  for(;;){
   if(quiet())continue;
   {static uint32_t t;static uint8_t n;       // ESP держит TP12 поднятой, пока она жива
-   if(ms-t>=50){t=ms;int e=GPIOA->IDR>>5&1;if(e==esp)n=0;else if(++n>=4){n=0;esp=e;update(D_PANEL);}}}
+   if(ms-t>=50){t=ms;int e=GPIOA->IDR>>5&1;if(e==esp)n=0;else if(++n>=4){n=0;esp=e;if(!e&&focus==F_REC)focus=F_HPOS;update(D_PANEL);}}}
   draw();
   int f=flags;
   if((f&STARTED)&&(S.meas&M_SHOW)&&mdirty){mdirty=0;draw_measure();}

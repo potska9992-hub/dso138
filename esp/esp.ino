@@ -678,7 +678,7 @@ static bool do_ota(void)
   return true;
 }
 
-static volatile bool wifiWant = false, wifiOn = false;   /* включает и выключает loop() */
+static volatile bool wifiWant = false, wifiOn = false, syncing = false;   /* включает и выключает loop(); syncing: идёт получение времени */
 #include "most.h"
 #include "most_bin.h"
 #include "link.h"
@@ -1118,7 +1118,7 @@ void loop()
 {
   static bool valid = false; static uint32_t boot = 0;
   if (digitalRead(PIN_BOOT)) boot = 0; else if (!boot) boot = millis(); else if (millis() - boot > 3000) wifiWant = true;
-  if (dsoGone) wifiWant = true;                /* DSO молчит: страница нужна, чтобы его прошить */
+  if (syncing) { delay(20); return; }          /* берём время, Wi-Fi занят */
   if (wifiWant && !wifiOn) { if (!T.run) wifi_on(); } else if (!wifiWant && wifiOn && !busy) wifi_off();
   if (wifiOn) wifi_loop();
   if (!valid && millis() > 15000) { valid = true; esp_ota_mark_app_valid_cancel_rollback(); }

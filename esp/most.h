@@ -57,7 +57,7 @@ static inline uint32_t fr_first(uint32_t no, uint32_t seed) { return (no + 1) * 
 #define LV_Y 26
 #define LV_W 299
 #define LV_H 128
-#define LV_NTB 14                 /* 0.1мс 0.2 0.5 1 2 5 10 20 50 0.1с 0.2 0.5 1 2 */
+#define LV_NTB 15                 /* 50мкс 0.1мс 0.2 0.5 1 2 5 10 20 50 0.1с 0.2 0.5 1 2 */
 #define CL_BLACK  0x0000
 #define CL_WHITE  0xFFFF
 #define CL_YELLOW 0x07FF

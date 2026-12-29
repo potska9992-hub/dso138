@@ -1,7 +1,6 @@
 /* Меню на экране DSO. Всё рисует ESP короткими командами, DSO только показывает и сообщает о кнопках */
 #pragma once
 enum { K_NONE = 0, K_REDRAW = 0x1000, K_LOST = 0x2000 };
-static volatile bool dsoGone = false;
 static uint32_t ob[200]; static int on_;       /* накопленные команды */
 static uint32_t uEpoch, uEv, uMs, uMsAt; static bool uUp; static int uGap = 6;   /* uGap: как часто спрашивать DSO, мс */
 
@@ -366,7 +365,7 @@ static int fwmenu(void)
 {
   bool was = wifiWant;
   int r = fwmenu_();
-  if (!dsoGone) wifiWant = was;
+  wifiWant = was;
   return r;
 }
 /* ---------- Wi-Fi ---------- */
@@ -444,13 +443,9 @@ static int main_menu(bool v2)                  /* до потери связи �
 #include "dso2.h"
 static void ui_loop(void *)
 {
-  uint32_t seen = millis(), hold = 0, stuck = 0, lastMs = 0; bool met = false;
+  uint32_t hold = 0, stuck = 0, lastMs = 0;
   for (;;) {
     int r = lk_poll();
-    if (r == LK_OK) met = true;
-    else if (!met && !T.run && millis() > 10000) { met = true; wifiWant = true; }  /* меню в DSO нет: без страницы не обойтись */
-    if (r != LK_NONE) { seen = millis(); dsoGone = false; }
-    else if (millis() - seen > 10000) dsoGone = true;           /* DSO молчит: loop() включит Wi-Fi */
     if (r == LK_OK) {
       if (M.ms != lastMs) {                    /* мост живой */
         lastMs = M.ms; stuck = 0;

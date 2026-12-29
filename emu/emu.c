@@ -93,7 +93,7 @@ static void wr_cb(uc_engine*u,u64 off,unsigned sz,u64 val,void*d){u32 a=0x400000
  case 0x40022010:REG(w)=v;if((v&0x42)==0x42){erase(REG(0x40022014));REG(w)=v&~0x40u;}return;
  case 0x40020008:if((v&1)&&!(REG(w)&1)){dma_rel=REG(0x4002000c); if(extra&&(REG(0x40012408)&0x100)){extra=0;int a=signal_at(0);u16 h=a;uc_mem_write(uc,REG(0x40020014),&h,2);REG(0x4002000c)--;}}break;
  case 0x4002000c:dma_rel=v;break;
- case 0x40012c14:case 0x40000014:return;
+ case 0x40012c14:if(v&1){REG(0x40012c24)=0;void t1ug_(void);t1ug_();}return;case 0x40000014:return;
  }
  if(w==0x40000000&&(v&1)&&!(REG(w)&1))need0=1;
  if(sz==4)REG(w)=v;else if(sz==2){u32 s=(a&2)*8;REG(w)=(REG(w)&~(0xffffu<<s))|((v&0xffff)<<s);if(!(a&2)&&w<0x40018000&&w!=0x40010c00)REG(w)&=0xffff;}
@@ -107,6 +107,8 @@ static void sys_w(uc_engine*u,u64 off,unsigned sz,u64 v,void*d){u32 w=off&~3;
  else if(w>=0x100&&w<0x120)iser[(w-0x100)/4]|=v;else if(w>=0x180&&w<0x1a0)iser[(w-0x180)/4]&=~v;}
 static u64 dwt_r(uc_engine*u,u64 off,unsigned sz,void*d){return off==4?(u32)now:0;}static void dwt_w(uc_engine*u,u64 off,unsigned sz,u64 v,void*d){}
 // ---- время
+static void t1ug(void);void t1ug_(void){t1ug();}
+static u32 t1psc,t1arr=0xffff,t1pc;static void t1ug(void){t1psc=REG(0x40012c28)&0xffff;t1arr=REG(0x40012c2c)&0xffff;t1pc=0;} // теневые регистры TIM1
 static void trig(double t);
 static void sample(double t){conv1=1;if(need0){need0=0;t0=t;runs=0;}runs++;int a=stuck1?0:signal_at(t+1e-9);
  // АЦП1 от TIM2 CC2
@@ -126,7 +128,7 @@ static void adv(u32 dt){
    tim2_ph+=s;tq+=s;left-=s;double t=(end-left)/72e6;
    if(tq>=36-1e-6){tq=0;if(!syncm)trig(t);}
    if(tim2_ph>=per-1e-6){tim2_ph=0;if(freeze>=0&&!need0&&(long)runs>=freeze)continue;if(stopcap&&need0)continue;sample(t);if(syncm)trig(t+1e-9);
-     if((REG(0x40012c00)&1)&&(REG(0x40012c08)&7)==7){u32 c=(REG(0x40012c24)&0xffff)+1;if(c>(REG(0x40012c2c)&0xffff))c=0;REG(0x40012c24)=c;if(c==(REG(0x40012c38)&0xffff))REG(0x40012c10)|=4;}
+     if((REG(0x40012c00)&1)&&(REG(0x40012c08)&7)==7)if(++t1pc>t1psc){t1pc=0;u32 c=(REG(0x40012c24)&0xffff)+1;if(c>t1arr){c=0;t1ug();}REG(0x40012c24)=c;if(c==(REG(0x40012c38)&0xffff))REG(0x40012c10)|=4;}
      per=(double)((REG(0x40000028)&0xffff)+1)*((REG(0x4000002c)&0xffff)+1);}
   }} else if(!syncm){static u32 z;z+=dt;if(z>36){z=0;trig(end/72e6);}}
  now=end;

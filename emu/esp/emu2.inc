@@ -29,8 +29,8 @@ static FILE*img;static int CAP,PAUSE=0,wc_;static double KBS=1500;static bool DE
 static int sdmmc_card_init(const sdmmc_host_t*,sdmmc_card_t*k){k->csd.capacity=CAP;k->csd.sector_size=512;k->cid.serial=0xABCD;return 0;}
 static int sdmmc_get_status(sdmmc_card_t*){return DEAD;}
 static void io(void*b,size_t s,size_t n,bool w){pthread_mutex_lock(&im);fseek(img,s*512L,0);if(w){fwrite(b,512,n,img);fflush(img);}else{fread(b,512,n,img);if(FLIP&&s<=(size_t)FLIP&&s+n>(size_t)FLIP)((char*)b)[(FLIP-s)*512+7]^=4;}pthread_mutex_unlock(&im);}
-static int sdmmc_write_sectors(sdmmc_card_t*,const void*b,size_t s,size_t n){if(DEAD)return 0x107;usleep(n*512/KBS*1000);if(PAUSE&&++wc_%200==0)usleep(PAUSE*1000);io((void*)b,s,n,1);return 0;}
-static int sdmmc_read_sectors(sdmmc_card_t*,void*b,size_t s,size_t n){if(DEAD)return 0x107;io(b,s,n,0);return 0;}
+static int sdmmc_write_sectors(sdmmc_card_t*,const void*b,size_t s,size_t n){if(DEAD)return 0x107;if(!dma_on){printf("DMA OFF\n");return 0x105;}usleep(n*512/KBS*1000);if(PAUSE&&++wc_%200==0)usleep(PAUSE*1000);io((void*)b,s,n,1);return 0;}
+static int sdmmc_read_sectors(sdmmc_card_t*,void*b,size_t s,size_t n){if(DEAD)return 0x107;if(!dma_on){printf("DMA OFF\n");return 0x105;}io(b,s,n,0);return 0;}
 extern "C"{DSTATUS disk_status(BYTE){return 0;}DSTATUS disk_initialize(BYTE){return 0;}
 DRESULT disk_read(BYTE,BYTE*b,LBA_t s,UINT n){io(b,s,n,0);return RES_OK;}DRESULT disk_write(BYTE,const BYTE*b,LBA_t s,UINT n){io((void*)b,s,n,1);return RES_OK;}
 DRESULT disk_ioctl(BYTE,BYTE c,void*p){if(c==GET_SECTOR_COUNT)*(LBA_t*)p=CAP;if(c==GET_BLOCK_SIZE)*(DWORD*)p=1;return RES_OK;}}
@@ -124,9 +124,11 @@ static void emu_start(){pthread_t t;pthread_create(&t,0,emu_loop,0);}
 /* ESP забирает посылку */
 typedef struct SD{int hz,mode;}*spi_device_handle_t;typedef struct{int flags;size_t length,rxlength;void*rx_buffer;const void*tx_buffer;}spi_transaction_t;
 typedef struct{int mode,clock_speed_hz,input_delay_ns,spics_io_num,flags,queue_size;}spi_device_interface_config_t;
-static int spi_bus_initialize(int h,spi_bus_config_t*b,int){if(h==2){bool ok=b->sclk_io_num==(WIR[1]>=8?WIR[1]+10:WIR[1])&&b->miso_io_num==(WIR[2]>=8?WIR[2]+10:WIR[2]);if(!ok){printf("BAD SPI PINS\n");fflush(stdout);}}return 0;}static void spi_bus_free(int){}
+static int spi_bus_initialize(int h,spi_bus_config_t*b,int){dma_on=true;if(h==2){bool ok=b->sclk_io_num==(WIR[1]>=8?WIR[1]+10:WIR[1])&&b->miso_io_num==(WIR[2]>=8?WIR[2]+10:WIR[2]);if(!ok){printf("BAD SPI PINS\n");fflush(stdout);}}return 0;}static void spi_bus_free(int h){dma_on=false;}
 static int spi_bus_add_device(int,spi_device_interface_config_t*d,spi_device_handle_t*h){*h=new SD{d->clock_speed_hz,d->mode};return 0;}static void spi_bus_remove_device(spi_device_handle_t h){delete h;}
 static int spi_device_transmit(spi_device_handle_t h,spi_transaction_t*t){int n=t->length/8;uint8_t*o=(uint8_t*)t->rx_buffer;memset(o,255,n);
  if(armed&&dmaL>0){if(n>100){int64_t L=esp_timer_get_time()-armt;if(L>5000){late++;if(L>lmax)lmax=L;printf("LATE %d %d\n",late,(int)L);fflush(stdout);}}int k=dmaL<n?(int)dmaL:n;static long c;bool slip=SLIP&&++c%SLIP==0;if(slip)k-=1;u32 a=dmaA;memcpy(o,tg.ram+(a-0x20000000),k);if(slip)for(int i=n-1;i>0;i--)o[i]=o[i]<<3|o[i-1]>>5;dmaA=a+k;if(h->hz>MAXHZ&&rand()%3==0)o[rand()%n]^=8;{int64_t q=esp_timer_get_time();usleep(n*8*1000000LL/h->hz);q=esp_timer_get_time()-q;if(q>4000){printf("OVERSLEEP %d frame %d\n",(int)q,n>100?*(int*)(o+4):-1);fflush(stdout);}}if((dmaL-=k)==0){armed=false;dmaTC=1;}}else usleep(n*8*1000000LL/h->hz);return 0;}
 #define free hfree
 #define malloc(n) heap_caps_malloc(n,1)
+
+uint32_t rg_(uint32_t a){return Rg_[(a-0x40000000)/4];}

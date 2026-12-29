@@ -20,8 +20,8 @@ static const char *tstr(uint32_t s, char *b, int n)      /* сколько вр�
 }
 static const char *const mdName[3] = { "быстрый, 857 тыс/с", "долгий, 107 тыс/с", "сутками, 5000 пар/с" };
 /* ---------- идёт запись ---------- */
-static const char *const lvT[LV_NTB] = { "0.1 мс", "0.2 мс", "0.5 мс", "1 мс", "2 мс", "5 мс", "10 мс", "20 мс", "50 мс", "0.1 с", "0.2 с", "0.5 с", "1 с", "2 с" };
-static uint8_t lvTb = 6;
+static const char *const lvT[LV_NTB] = { "50 мкс", "0.1 мс", "0.2 мс", "0.5 мс", "1 мс", "2 мс", "5 мс", "10 мс", "20 мс", "50 мс", "0.1 с", "0.2 с", "0.5 с", "1 с", "2 с" };
+static uint8_t lvTb = 7;
 static void u_live(int on) { uint32_t *p = u_get(2); p[0] = OP_LIVE | 2 << 8 | (uint32_t)on << 16; p[1] = lvTb; }
 static int live_screen(void)
 {
@@ -148,34 +148,20 @@ static int recs(void)
 static const char *n_set(int i, char *b, int n)
 {
   static const char *const d[4] = { "до остановки", "1 мин", "10 мин", "60 мин" };
-  time_t t = time(NULL); struct tm k; localtime_r(&t, &k);
   if (i == 0) snprintf(b, n, "Режим: %s", mdName[recMode]);
   if (i == 1) snprintf(b, n, "Длительность: %s", d[recDur]);
-  if (i == 2) { if (t > 1700000000) strftime(b, n, "Часы: %d.%m.%Y %H:%M", &k); else snprintf(b, n, "Часы: не стоят, взять по Wi-Fi"); }
-  if (i == 3) return "Сервис: карта, прошивки, тесты";
+  if (i == 2) return "Сервис: карта, прошивки, тесты";
   return b;
-}
-static int clock_set(void)
-{
-  bool was = wifiWant; int r = need_net("Часы");
-  if (r > 0) {
-    u_clear("Часы", "SEL назад"); u_text(8, 60, "Спрашиваю время в интернете", CL_WHITE, 0, 0, 38); r = 0;
-    uint32_t t0 = millis(); while (time(NULL) < 1700000000 && millis() - t0 < 20000 && !r) { int k = u_key(200); if (k == K_LOST) r = -2; if (ISK(k, KEY_SEL)) break; }
-    if (!r && time(NULL) < 1700000000 && millis() - t0 >= 20000) r = say_screen("Часы", "Время не пришло. Проверь, что в домашней сети есть интернет", CL_RED);
-  }
-  if (!dsoGone) wifiWant = was;
-  return r;
 }
 static int settings(void)
 {
   int at = 0;
   for (;;) {
-    int r = menu("Настройки", 4, n_set, &at), e = 0;
+    int r = menu("Настройки", 3, n_set, &at), e = 0;
     if (r < 0) return r == -2 ? r : 0;
     if (r == 0) { recMode = (recMode + 1) % 3; prefs.putInt("rmode", recMode); }
     if (r == 1) { recDur = (recDur + 1) & 3; prefs.putInt("rdur", recDur); }
-    if (r == 2) e = clock_set();
-    if (r == 3) e = main_menu(true);
+    if (r == 2) e = main_menu(true);
     if (e == -2) return e;
   }
 }
@@ -215,6 +201,38 @@ static void rec_ui(void)
     if (r == -2 || e == -2) return;
   }
 }
+/* Один раз после включения питания: взять время по домашнему Wi-Fi и выключить его. На экране ничего, только
+   значок записи серый, пока TP12 не поднята. Потом перезапуск: Wi-Fi раздробил память, а записи нужен целый буфер.
+   Часы программный перезапуск переживают */
+RTC_NOINIT_ATTR static uint32_t SYN;
+static void clock_sync(void)
+{
+  static bool done = false;
+  if (done) return;
+  done = true;
+  int r = esp_reset_reason();
+  bool again = SYN == RTMAGIC && r != ESP_RST_POWERON && r != ESP_RST_BROWNOUT;   /* уже пробовали с последнего включения питания */
+  if (again || !nnet || time(NULL) > 1700000000 || wifiWant || wifiOn || busy || T.run) return;
+  syncing = true;
+  pool_free(); umnt();
+  WiFi.persistent(false); WiFi.setAutoReconnect(false); WiFi.mode(WIFI_STA);
+  uint32_t t0 = millis(); bool on = false;
+  int n = WiFi.scanNetworks();
+  for (int i = 0; i < nnet && !on && !wifiWant; i++) {
+    bool seen = false; for (int j = 0; j < n; j++) if (WiFi.SSID(j) == ns_[i]) seen = true;
+    if (!seen) continue;
+    WiFi.begin(ns_[i], np_[i]);
+    for (uint32_t t = millis(); !on && millis() - t < 12000 && millis() - t0 < 30000 && !wifiWant; on = WiFi.status() == WL_CONNECTED) delay(50);
+  }
+  WiFi.scanDelete();
+  if (on) {
+    configTzTime("EET-2EEST,M3.5.0/3,M10.5.0/4", "pool.ntp.org", "time.google.com");
+    while (time(NULL) < 1700000000 && millis() - t0 < 30000 && !wifiWant) delay(50);
+  }
+  WiFi.disconnect(false); delay(50); WiFi.mode(WIFI_OFF);
+  if (!wifiWant) { SYN = RTMAGIC; esp_ota_mark_app_valid_cancel_rollback(); delay(50); ESP.restart(); }
+  syncing = false;                             /* держали BOOT: дальше Wi-Fi включит loop() */
+}
 /* На экране осциллограф: провода DIO/CLK молчат, чтобы не мешать замерам. TP12 поднята: «ESP на месте».
    DSO поднимет TP11, когда на значке записи нажмут OK */
 static void scope_wait(void)
@@ -222,7 +240,8 @@ static void scope_wait(void)
   gpio_num_t in = (gpio_num_t)tpin[0], out = (gpio_num_t)tpin[1];
   uint32_t t = millis(); int up = 0;
   if (busy) { delay(50); return; }
-  tp_free();
+  tp_free(); clock_sync();
+  t = millis();
   gpio_set_pull_mode(in, GPIO_PULLDOWN_ONLY);
   gpio_set_level(out, 1); gpio_set_direction(out, GPIO_MODE_OUTPUT);
   while (!busy) {
