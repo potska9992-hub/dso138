@@ -36,6 +36,7 @@
 #include "diskio_sdmmc.h"
 #include "sdmmc_cmd.h"
 #include "driver/sdspi_host.h"
+#include "driver/sdmmc_host.h"
 #include "driver/spi_common.h"
 #include "driver/spi_master.h"
 #include "soc/dport_reg.h"
@@ -51,7 +52,7 @@
 #define AP_PASS "88888888"
 #define PIN_A 21          /* DIO */
 #define PIN_B 22          /* CLK */
-#define PIN_LED 2
+#define PIN_LED 23        /* светодиод по желанию: D2 занята картой */
 #define PIN_SDCS 26
 #define PIN_BOOT 0        /* держать 3 с: включить Wi-Fi, даже если экран DSO не работает */
 
@@ -80,6 +81,8 @@ static slot_t  slots[S_N];
 static Preferences prefs;
 static SemaphoreHandle_t swdLock;
 static TaskHandle_t work;
+/* то, что нужно только вместе с Wi-Fi: пока он выключен, эта память отдана буферу записи */
+static struct wm_t { char txt[2600], out[1600]; uint8_t b1[1024], b2[2048]; uint32_t b3[256]; } *wmem;
 static volatile uint8_t job, busy, result, pct;   /* result: 0 нет, 1 хорошо, 2 ошибка */
 static char step_[120], msg_[420];
 static char myMd5[36];
@@ -363,7 +366,7 @@ static bool sget(int s, uint32_t o, void *b, uint32_t n) { return !esp_partition
 static bool send_(int s, uint32_t len, uint32_t addr, const char *name)
 {
   slot_t h; memset(&h, 0, sizeof h);
-  static uint8_t b[1024];
+  uint8_t (&b)[1024] = wmem->b1;
   MD5Builder m; m.begin();
   for (uint32_t o = 0; o < len; o += 1024) { uint32_t n = len - o < 1024 ? len - o : 1024; if (!sget(s, o, b, n)) return fail("Не читается память ESP"); m.add(b, n); }
   m.calculate();
@@ -573,20 +576,20 @@ static bool fetch(const char *path, sink_t f, uint32_t *got)
   esp_http_client_close(h); esp_http_client_cleanup(h);
   return ok;
 }
-static char txt[2600];
+#define gtxt (wmem->txt)
 static bool to_txt(uint32_t o, const uint8_t *b, uint32_t n)
 {
-  if (o + n >= sizeof txt) return fail("Непонятный ответ GitHub");
-  memcpy(txt + o, b, n); txt[o + n] = 0; return true;
+  if (o + n >= sizeof gtxt) return fail("Непонятный ответ GitHub");
+  memcpy(gtxt + o, b, n); gtxt[o + n] = 0; return true;
 }
 static bool ghver(const char *path, gh_t *g)
 {
   uint32_t got; gh_t t; memset(&t, 0, sizeof t);
   unsigned z = 0;                              /* версия md5 размер дата время */
   char d[12] = "", c[8] = "";
-  txt[0] = 0;
+  gtxt[0] = 0;
   if (!fetch(path, to_txt, &got)) return false;
-  if (sscanf(txt, "%15s %35s %u %11s %7s", t.ver, t.md5, &z, d, c) < 3 || strlen(t.md5) != 32 || !z) return fail("Непонятный ответ GitHub");
+  if (sscanf(gtxt, "%15s %35s %u %11s %7s", t.ver, t.md5, &z, d, c) < 3 || strlen(t.md5) != 32 || !z) return fail("Непонятный ответ GitHub");
   t.size = z; snprintf(t.date, sizeof t.date, "%s %s", d, c);
   *g = t;
   return true;
@@ -595,12 +598,12 @@ static bool ghver(const char *path, gh_t *g)
 static bool ghlist(void)
 {
   uint32_t got; int k = 0;
-  txt[0] = 0;
+  gtxt[0] = 0;
   if (!fetch("dso/list2.txt", to_txt, &got)) return false;
   static gh_t t[NFW];
   memset(t, 0, sizeof t);
   char *sv = NULL;
-  for (char *l = strtok_r(txt, "\n", &sv); l && k < NFW; l = strtok_r(NULL, "\n", &sv)) {
+  for (char *l = strtok_r(gtxt, "\n", &sv); l && k < NFW; l = strtok_r(NULL, "\n", &sv)) {
     unsigned z = 0; int o = 0;
     if (sscanf(l, "%15s %35s %u %19s %n", t[k].ver, t[k].md5, &z, t[k].date, &o) < 4 || strlen(t[k].md5) != 32 || !z || z > SLOT_MAX) { memset(&t[k], 0, sizeof t[k]); continue; }
     t[k].size = z;
@@ -860,9 +863,9 @@ static const char index_html[] =
   "setInterval(poll,700);poll();\n"
   "</script></body></html>\n";
 
-static char out[1600];
-#define SEND(...) do { int n_ = snprintf(out, sizeof out, __VA_ARGS__); \
-    if (httpd_resp_send_chunk(r, out, n_ < (int)sizeof out ? n_ : sizeof out - 1)) return ESP_FAIL; } while (0)
+#define wout (wmem->out)
+#define SEND(...) do { int n_ = snprintf(wout, sizeof wout, __VA_ARGS__); \
+    if (httpd_resp_send_chunk(r, wout, n_ < (int)sizeof wout ? n_ : sizeof wout - 1)) return ESP_FAIL; } while (0)
 #define U(x) (unsigned)(x)
 static const char *js(const char *s, char *o, int n)   /* строка внутрь JSON */
 {
@@ -973,7 +976,7 @@ static esp_err_t h_do(httpd_req_t *r)
 /* файл со страницы: уже разобранный .bin, адрес и имя в запросе */
 static esp_err_t h_up(httpd_req_t *r)
 {
-  static uint8_t b[2048];
+  uint8_t (&b)[2048] = wmem->b2;
   char nm[140] = "";
   if (!own(r)) return text(r, "Открой страницу ESP заново");
   if (busy || T.run) return text(r, "Уже идёт работа, подожди");
@@ -1004,7 +1007,7 @@ static esp_err_t raw_(httpd_req_t *r, const char *nm)
 /* память чипа, процессор DSO при этом не останавливается. f=1 отдать файлом */
 static esp_err_t h_mem(httpd_req_t *r)
 {
-  static uint32_t b[256];
+  uint32_t (&b)[256] = wmem->b3;
   uint32_t a = num(r, "a", FBASE) & ~3u, n = (num(r, "n", 256) + 3) & ~3u;
   bool file = num(r, "f", 0);
   if (!n || n > 0x100000) return text(r, "Неправильная длина");
@@ -1070,6 +1073,7 @@ static void wifi_on(void)
 {
   pool_free(); umnt();                         /* память нужна Wi-Fi и связи с GitHub */
   /* прошивальщик работает только вместе с Wi-Fi, без него память отдаём записи */
+  if (!wmem) wmem = (struct wm_t *)malloc(sizeof *wmem);
   if (!wb) wb = (uint32_t *)malloc(2048);
   if (!fb) fb = (uint8_t *)malloc(2048);
   if (!work) xTaskCreatePinnedToCore(worker, "work", 10240, NULL, 3, &work, 1);
@@ -1089,7 +1093,7 @@ static void wifi_off(void)
   WiFi.mode(WIFI_OFF);
   addSt = 0;
   if (work) { vTaskDelete(work); work = NULL; delay(20); }
-  free(wb); free(fb); wb = NULL; fb = NULL;
+  free(wb); free(fb); free(wmem); wb = NULL; fb = NULL; wmem = NULL;
   pool_alloc(false);
   wifiOn = false;
 }

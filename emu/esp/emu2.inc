@@ -23,14 +23,18 @@ typedef int gpio_num_t;
 enum{GPIO_MODE_INPUT,GPIO_MODE_OUTPUT,GPIO_PULLUP_ONLY,GPIO_PULLDOWN_ONLY,GPIO_FLOATING,GPIO_INTR_ANYEDGE};
 static void gpio_reset_pin(int){}static int DIR_[40];static void gpio_set_direction(int p,int m){DIR_[p]=m==GPIO_MODE_OUTPUT;}static void gpio_set_pull_mode(int,int){}static void gpio_pullup_en(int){}static void gpio_set_intr_type(int,int){}static void gpio_install_isr_service(int){}static void gpio_intr_enable(int){}
 static void(*isrf)(void*);static int isrp;static void gpio_isr_handler_add(int p,void(*f)(void*),void*){isrp=p;isrf=f;}static void gpio_isr_handler_remove(int){isrf=0;}
-typedef struct{int slot;int max_freq_khz;}sdmmc_host_t;
-typedef struct{sdmmc_host_t host;struct{char name[8];int mfg_id;unsigned serial;}cid;struct{int capacity,sector_size;}csd;}sdmmc_card_t;
+typedef struct{int slot;int max_freq_khz;int flags;}sdmmc_host_t;
+#define SDMMC_HOST_DEFAULT() {1,20000,0}
+#define SDMMC_SLOT_CONFIG_DEFAULT() {4,0}
+enum{SDMMC_HOST_FLAG_1BIT=1,SDMMC_SLOT_FLAG_INTERNAL_PULLUP=1};
+typedef struct{sdmmc_host_t host;struct{char name[8];int mfg_id;unsigned serial;}cid;struct{int capacity,sector_size;}csd;int max_freq_khz;}sdmmc_card_t;
+typedef struct{int width,flags;}sdmmc_slot_config_t;static int SDM=getenv("SDM")?atoi(getenv("SDM")):0;static bool insd=false;static int E40=0;
 static FILE*img;static int CAP,PAUSE=0,wc_;static double KBS=1500;static bool DEAD=0;static long FLIP=0;static pthread_mutex_t im=PTHREAD_MUTEX_INITIALIZER;
-static int sdmmc_card_init(const sdmmc_host_t*,sdmmc_card_t*k){k->csd.capacity=CAP;k->csd.sector_size=512;k->cid.serial=0xABCD;return 0;}
+static int sdmmc_card_init(const sdmmc_host_t*h,sdmmc_card_t*k){k->host=*h;k->max_freq_khz=40000;if(insd)printf("SDINIT %d\n",h->max_freq_khz);k->csd.capacity=CAP;k->csd.sector_size=512;k->cid.serial=0xABCD;return 0;}
 static int sdmmc_get_status(sdmmc_card_t*){return DEAD;}
 static void io(void*b,size_t s,size_t n,bool w){pthread_mutex_lock(&im);fseek(img,s*512L,0);if(w){fwrite(b,512,n,img);fflush(img);}else{fread(b,512,n,img);if(FLIP&&s<=(size_t)FLIP&&s+n>(size_t)FLIP)((char*)b)[(FLIP-s)*512+7]^=4;}pthread_mutex_unlock(&im);}
-static int sdmmc_write_sectors(sdmmc_card_t*,const void*b,size_t s,size_t n){if(DEAD)return 0x107;if(!dma_on){printf("DMA OFF\n");return 0x105;}usleep(n*512/KBS*1000);if(PAUSE&&++wc_%200==0)usleep(PAUSE*1000);io((void*)b,s,n,1);return 0;}
-static int sdmmc_read_sectors(sdmmc_card_t*,void*b,size_t s,size_t n){if(DEAD)return 0x107;if(!dma_on){printf("DMA OFF\n");return 0x105;}io(b,s,n,0);return 0;}
+static int sdmmc_write_sectors(sdmmc_card_t*k_,const void*b,size_t s,size_t n){if(DEAD)return 0x107;if(insd&&k_->host.max_freq_khz>20000&&E40++==(getenv("CRC40")?atoi(getenv("CRC40")):-9))return 0x109;if(!insd&&!dma_on){printf("DMA OFF\n");return 0x105;}usleep(n*512/(insd?KBS*2:KBS)*1000);if(PAUSE&&++wc_%200==0)usleep(PAUSE*1000);io((void*)b,s,n,1);return 0;}
+static int sdmmc_read_sectors(sdmmc_card_t*k_,void*b,size_t s,size_t n){if(DEAD)return 0x107;if(insd&&k_->host.max_freq_khz>20000&&E40++==(getenv("CRC40")?atoi(getenv("CRC40")):-9))return 0x109;if(!insd&&!dma_on){printf("DMA OFF\n");return 0x105;}io(b,s,n,0);return 0;}
 extern "C"{DSTATUS disk_status(BYTE){return 0;}DSTATUS disk_initialize(BYTE){return 0;}
 DRESULT disk_read(BYTE,BYTE*b,LBA_t s,UINT n){io(b,s,n,0);return RES_OK;}DRESULT disk_write(BYTE,const BYTE*b,LBA_t s,UINT n){io((void*)b,s,n,1);return RES_OK;}
 DRESULT disk_ioctl(BYTE,BYTE c,void*p){if(c==GET_SECTOR_COUNT)*(LBA_t*)p=CAP;if(c==GET_BLOCK_SIZE)*(DWORD*)p=1;return RES_OK;}}
@@ -43,6 +47,7 @@ typedef struct{bool format_if_mount_failed;int max_files;}esp_vfs_fat_mount_conf
 static FATFS fs_;static sdmmc_card_t cd;
 static std::vector<void*> mm;static void munm(){for(void*p:mm)hfree(p);mm.clear();}
 static int esp_vfs_fat_sdspi_mount(const char*,sdmmc_host_t*h,void*,void*,sdmmc_card_t**c){for(int n:{20000,4200,1200,900}){void*p=heap_caps_malloc(n,1);if(!p){munm();return 0x101;}mm.push_back(p);}if(f_mount(&fs_,"0:",1)){munm();return -1;}cd.host=*h;strcpy(cd.cid.name,"SD32G");sdmmc_card_init(h,&cd);*c=&cd;return 0;}
+static int esp_vfs_fat_sdmmc_mount(const char*a,sdmmc_host_t*h,sdmmc_slot_config_t*,void*,sdmmc_card_t**c){if(!SDM)return 0x107;insd=true;return esp_vfs_fat_sdspi_mount(a,h,0,0,c);}static int sdmmc_host_init(){return SDM?0:0x107;}static int sdmmc_host_init_slot(int,void*){return 0;}static void sdmmc_host_deinit(){}
 static void esp_vfs_fat_sdcard_unmount(const char*,sdmmc_card_t*){munm();f_mount(0,"0:",0);}
 typedef int sdspi_dev_handle_t;static int sdspi_host_init(){return 0;}static int sdspi_host_init_device(void*,int*h){*h=1;return 0;}static int sdspi_host_remove_device(int){return 0;}static int sdspi_host_deinit(){return 0;}
 static int ff_diskio_get_drive(BYTE*d){*d=0;return 0;}static void ff_diskio_register_sdmmc(int,sdmmc_card_t*k){k->csd.capacity=CAP;}static void ff_diskio_unregister(int){}
@@ -67,7 +72,7 @@ static int SWV[4]={0,0x600,0x600,0xA00};static uint64_t adn,sk;static u32 af,apo
 static int sigv(uint64_t k){if(CONST>=0)return CONST;int64_t p=k%4000;int v=p<2000?700+p*3/4:2200-(p-2000)*3/4;if(k/857143%5==4)v=2048+(v-1450)/8;if((k/3000000)&&k%3000000<40)v=3900;return v;}
 static int pal(int i){u32 m=REG(0x40010800)>>(i*4)&15;return (m&3)&&!(m&8)?oA>>i&1:i==5&&DIR_[18]?lv[18]&1:i==6?1:0;}   /* PA4..6 */
 static int WIR[3]={5,8,9},MAXHZ=99000000,SLIP=0; /* TP i пришла на D (8 = D18, 9 = D19) */
-static int gpio_get_level(int p){if(p==27){if(DEAD||lv[26])return 1;return osh>>(bits?8-bits:0)&1;}for(int i=0;i<3;i++)if((WIR[i]>=8?WIR[i]+10:WIR[i])==p)return pal(4+i);return p>=5&&p<=19&&p!=13&&p!=14?0:1;}
+static int gpio_get_level(int p){if(p==27){if(DEAD||lv[26]||SDM)return 1;return osh>>(bits?8-bits:0)&1;}for(int i=0;i<3;i++)if((WIR[i]>=8?WIR[i]+10:WIR[i])==p)return pal(4+i);return p>=5&&p<=19&&p!=13&&p!=14?0:1;}
 static void rdy(){auto f=isrf;if(f)f(0);}
 static void setA(u32 v){u32 o=oA;oA=v;if((o^v)&0x10)rdy();if((o^v)&0x80)jk++;}
 static std::atomic<int> dmaL{0},dmaTC{0};static std::atomic<u32> dmaA{0};static std::atomic<bool> armed{false};

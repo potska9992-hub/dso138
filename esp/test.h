@@ -503,6 +503,7 @@ static void card_lines(void)
   uint32_t fr = card_free(), s = (uint64_t)fr * 1000000 / RATE;
   tl(0, "\1%s, %u.%u ГБ, %s", C.name[0] ? C.name : "Карта", UU(C.mb / 1000), UU(C.mb % 1000 / 100), C.fs);
   tl(1, "Свободно %u МБ", UU(fr));
+  tl(3, "%cРежим %s, %u МГц", sdm ? 1 : 3, sdm ? "SD" : "SPI", UU(cKhz / 1000));
   if (s >= 3600) tl(2, "Хватит на %u ч %u мин записи", UU(s / 3600), UU(s / 60 % 60)); else tl(2, "Хватит на %u мин записи", UU(s / 60));
 }
 static bool job_card(bool again)

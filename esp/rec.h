@@ -49,27 +49,34 @@ static uint32_t fc_l2(uint32_t g) { return 2 + g * 1025 + 1024; }
 static uint32_t fc_size(uint32_t d) { return !d ? 2 : fc_tail((d - 1) / SBD) + 1 + (d % GRD == 0); }
 static uint32_t d_fit(uint32_t f) { if (f < 34) return 0; uint32_t r = (f - 2) % 1025 / 32; return (f - 2) / 1025 * GRD + (r > 31 ? 31 : r) * SBD; }
 
-/* два куска памяти под обзоры: из буфера записи, а если его нет, обычные */
-static uint8_t *rb[2]; static bool rbPool;
-static bool rb_take(void)
-{
-  if (cD >= 4) {
-    cD -= 2; cN -= 2; rb[0] = cq[cD]; rb[1] = cq[cD + 1];
-    for (int i = cD; i < cN; i++) { cq[i] = cq[i + 2]; cir[i] = cir[i + 2]; }
-    return rbPool = true;
-  }
-  rbPool = false;
-  rb[0] = (uint8_t *)heap_caps_malloc(CH, MALLOC_CAP_DMA); rb[1] = (uint8_t *)heap_caps_malloc(CH, MALLOC_CAP_DMA);
-  if (rb[0] && rb[1]) return true;
-  heap_caps_free(rb[0]); heap_caps_free(rb[1]); return false;
-}
+/* Память под обзоры: блок rb (8 КБ), пары по 4 КБ и таблица (по 4 КБ). Мелкие берём из остатков, куда кусок буфера
+   не помещается, блок из самого буфера. grow: буфер забирает ещё и то, что лежало про запас для карты: она уже
+   подключена. Потом всё возвращается */
+static uint8_t *rb, *rL, *rT; static uint8_t rbHow, grown;   /* rbHow: бит 0 rb из буфера, бит 1 rL и rT одним куском из буфера */
+static uint8_t *dma_get(uint32_t n) { return (uint8_t *)heap_caps_malloc(n, MALLOC_CAP_DMA); }
+static void q_add(uint8_t *p) { for (int i = cN; i > cD; i--) { cq[i] = cq[i - 1]; cir[i] = cir[i - 1]; } cq[cD] = p; cir[cD] = false; cD++; cN++; }
+static uint8_t *q_pop(void) { uint8_t *p = cq[--cD]; cN--; for (int i = cD; i < cN; i++) { cq[i] = cq[i + 1]; cir[i] = cir[i + 1]; } return p; }
 static void rb_give(void)
 {
-  if (!rbPool) { heap_caps_free(rb[0]); heap_caps_free(rb[1]); return; }
-  for (int i = cN - 1; i >= cD; i--) { cq[i + 2] = cq[i]; cir[i + 2] = cir[i]; }
-  cq[cD] = rb[0]; cq[cD + 1] = rb[1]; cir[cD] = cir[cD + 1] = false; cD += 2; cN += 2;
+  while (grown) { heap_caps_free(q_pop()); grown--; }
+  if (rbHow & 2) q_add(rL); else { heap_caps_free(rL); heap_caps_free(rT); }
+  if (rbHow & 1) q_add(rb); else heap_caps_free(rb);
+  rb = rL = rT = NULL; rbHow = 0;
 }
-
+static bool rb_take(bool grow = false)
+{
+  static const uint16_t keep[] = { 4608, 4608, 3400, 2300, 1400, 1400 };       /* приём, его стек, файл и папка при закрытии */
+  void *g[6] = { 0 };
+  if (grow) { if (fl) { free(fl); fl = NULL; nfl = 0; } for (int i = 0; i < 6; i++) g[i] = heap_caps_malloc(keep[i], MALLOC_CAP_DMA); }
+  rbHow = grown = 0;
+  if (cD >= 3) { rb = q_pop(); rbHow = 1; } else rb = dma_get(CH);
+  rL = dma_get(4096); rT = dma_get(4096);
+  if (!rL || !rT) { heap_caps_free(rL); heap_caps_free(rT); rL = rT = NULL; if (cD >= 3) { rL = q_pop(); rT = rL + 4096; rbHow |= 2; } }
+  if (!rb || !rL) { rL = rT = NULL; rb_give(); for (void *p : g) heap_caps_free(p); return false; }
+  uint8_t *p; while (grow && cN < MAXN && (p = dma_get(CH))) { q_add(p); grown++; }
+  for (void *p : g) heap_caps_free(p);
+  return true;
+}
 static const char *size_s(uint32_t d, char *b, int n)
 {
   uint32_t k = (uint64_t)fc_size(d) * CH / 1000;
@@ -78,9 +85,9 @@ static const char *size_s(uint32_t d, char *b, int n)
 }
 /* ---------- обзоры ---------- */
 static uint32_t oD, oS0, oM0, oTc; static uint8_t oTl, oTh;   /* следующий кусок данных; первый сектор файла; метки в прошлом обзоре; набираемая пара таблицы */
-#define oT  (rb[0])                           /* обзор блока */
-#define oL2 (rb[1])                           /* пары по 4 КБ */
-#define oTb (rb[1] + 4096)                    /* таблица */
+#define oT  rb                                /* обзор блока */
+#define oL2 rL                                /* пары по 4 КБ */
+#define oTb rT                               /* таблица */
 static void tab_push(uint8_t lo, uint8_t hi)  /* ещё 4 КБ записи */
 {
   head_t *h = &R.h;
@@ -180,7 +187,7 @@ static const char *rec_alloc(const char *fn, uint32_t want, uint32_t *got, uint3
     *got = want; return want < 34 ? "На карте нет места" : make_file(fn, (uint64_t)want * CH, s0);
   }
   uint32_t need = ((uint64_t)want * SPC + cs - 1) / cs, end = fs->n_fatent, from = fs->last_clst, bs = 0, bn = 0;
-  uint32_t *b = (uint32_t *)rb[0]; const uint32_t bw = CH / 4;            /* записей в буфере */
+  uint32_t *b = (uint32_t *)rb; const uint32_t bw = CH / 4;            /* записей в буфере */
   if (from < 2 || from >= end) from = 2;
   FRESULT x = f_open(&fil, fn, FA_WRITE | FA_CREATE_ALWAYS);
   if (!x) x = f_sync(&fil);
@@ -191,7 +198,7 @@ static const char *rec_alloc(const char *fn, uint32_t want, uint32_t *got, uint3
     uint32_t c = p ? 2 : from, e_ = p ? from : end, rs = 0, rn = 0, have = 0xFFFFFFFF;
     if (p) { e_ = from + need < end ? from + need : end; }
     for (; c < e_ && bn < need; c++) {
-      if (c / bw != have) { have = c / bw; if (sdmmc_read_sectors(card, b, fs->fatbase + have * SPC, SPC)) { x = FR_DISK_ERR; break; } if (!(have & 31)) delay(1); }
+      if (c / bw != have) { have = c / bw; if (!get(fs->fatbase + have * SPC, b, SPC)) { x = FR_DISK_ERR; break; } if (!(have & 31)) delay(1); }
       if (b[c % bw] & 0x0FFFFFFF) { rn = 0; continue; }
       if (!rn) { if ((c - 2 + sh) % al) continue; rs = c; }
       if (++rn > bn) { bn = rn; bs = rs; }
@@ -203,7 +210,7 @@ static const char *rec_alloc(const char *fn, uint32_t want, uint32_t *got, uint3
   if (x || *got < 34) { f_close(&fil); f_unlink(fn); return x ? "Таблица файлов карты не читается" : "Нет сплошного места: удали с карты лишнее или отформатируй её"; }
   for (uint32_t c = bs; c < bs + bn && !x; ) {                            /* цепочка в обе копии таблицы */
     uint32_t k = c / bw, o = c % bw, n = bw - o; if (n > bs + bn - c) n = bs + bn - c;
-    if (n < bw && sdmmc_read_sectors(card, b, fs->fatbase + k * SPC, SPC)) x = FR_DISK_ERR;
+    if (n < bw && !get(fs->fatbase + k * SPC, b, SPC)) x = FR_DISK_ERR;
     for (uint32_t i = 0; i < n; i++) b[o + i] = (n < bw ? b[o + i] & 0xF0000000 : 0) | (c + i + 1 == bs + bn ? 0x0FFFFFFF : c + i + 1);
     uint32_t se = o / 128, sn = (o + n + 127) / 128 - se;
     for (int f = 0; f < fs->n_fats && !x; f++) if (!put(fs->fatbase + f * fs->fsize + k * SPC + se, (uint8_t *)b + se * 512, sn)) x = FR_DISK_ERR;
@@ -255,7 +262,7 @@ static bool rec_real(void)
   int no = n ? last[0] + 1 : 1; if (no > 9999) return recf("Номера записей кончились: удали старые");
   rec_name(no);
   tl(0, "Готовлю место");
-  if (!rb_take()) return recf("Мало памяти");
+  if (!rb_take(true)) return recf("Мало памяти");
   werr = 0; cerr[0] = 0;
   uint32_t bps = rec_bps(recMode), want = FMAX;
   if (recDur) { want = fc_size(((uint64_t)bps * durMin[recDur] * 60 + CH - 1) / CH); if (want > FMAX) want = FMAX; }
@@ -309,7 +316,7 @@ static bool rec_real(void)
   uint32_t len = rec_ms((uint64_t)oD * CH, R.h.div2), lost = rec_ms((uint64_t)R.h.lost * FR_DATA, R.h.div2);
   rep("Запись %04d, режим %u, длина %u.%u с, прошло %u.%u с, кусков %u", no, recMode, UU(len / 1000), UU(len % 1000 / 100), UU(ms / 1000), UU(ms % 1000 / 100), UU(oD));
   rep("Потеряно посылок: в DSO %u, в ESP %u; испорчено %u, добавок %u", UU(gaps), UU(drop), UU(sb), UU(sl));
-  rep("Буфер: максимум %u из %u КБ. Карта: самая долгая запись %u мс, ошибок %u", UU(fmax / 1024), UU(buf / 1024), UU(pmax / 1000), UU(werr));
+  rep("Буфер: максимум %u из %u КБ. Карта %s %u МГц: самая долгая запись %u мс, ошибок %u", UU(fmax / 1024), UU(buf / 1024), sdm ? "SD" : "SPI", UU(cKhz / 1000), UU(pmax / 1000), UU(werr));
   if (cerr[0]) rep("%s", cerr);
   T.stop = 0; tclr("Запись закончена");
   if (!oD) return recf("%s", why[0] ? why : "Ничего не записано");
@@ -327,7 +334,7 @@ static bool rec_real(void)
 }
 
 /* ---------- список, открытие, восстановление ---------- */
-static bool rd_sec(uint32_t s, void *b, uint32_t n) { for (int i = 0; i < 3; i++) { if (!sdmmc_read_sectors(card, b, s, n)) return true; delay(5); } return false; }
+static bool rd_sec(uint32_t s, void *b, uint32_t n) { return get(s, b, n); }
 static bool rec_open_file(int no, uint32_t *s0, uint64_t *size)   /* заголовок в R.h, буфер rb уже взят */
 {
   rec_name(no);

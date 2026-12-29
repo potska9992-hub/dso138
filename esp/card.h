@@ -1,5 +1,7 @@
 /* Карта памяти по SPI: проверка, форматирование, непрерывный файл. Взято из проверенного теста карты (папка karta).
-   Контакты карты: 1-D26  2-D13  3-GND  4-3V3  5-D14  6-GND  7-D27 */
+   Подключение, прошивка узнаёт его сама:
+   родной режим SD, быстрый:  1-D26  2-D15  3-GND  4-3V3  5-D14  6-GND  7-D2, между D2 и 3V3 резистор 1 кОм
+   прежнее, SPI:              1-D26  2-D13  3-GND  4-3V3  5-D14  6-GND  7-D27 */
 #pragma once
 #define G(n) ((gpio_num_t)(n))
 #define PIN_CS   PIN_SDCS
@@ -24,6 +26,9 @@ typedef struct {
 static card_t C;
 static sdmmc_card_t *card;
 static bool bus;
+static bool sdm;                              /* карта в родном режиме SD */
+static uint32_t cKhz;                         /* частота, на которой работаем */
+static uint32_t sdMax = 40000;                /* после ошибок на 40 МГц остаётся 20 */
 #define STEP(i, st_, ...) do { C.s[i].st = st_; snprintf(C.s[i].t, sizeof C.s[i].t, __VA_ARGS__); } while (0)
 static const gpio_num_t pin[4] = { G(PIN_CS), G(PIN_MOSI), G(PIN_CLK), G(PIN_MISO) };
 static const char *cnm[4] = { "1 (D26)", "2 (D13)", "5 (D14)", "7 (D27)" };
@@ -94,7 +99,7 @@ static bool probe_lines(void)
         if (r != 1) vTaskDelay(pdMS_TO_TICKS(20));
     }
     if (r != 1) {
-        if (r == 0xFF) STEP(1, 2, "Карта молчит. Проверь: вставлена ли, 3.3 В на контакте 4, землю на 3, провода 1, 2, 5, 7");
+        if (r == 0xFF) STEP(1, 2, "Карта молчит. Проверь: вставлена ли, 3.3 В на 4, земля на 3, провода 2 на D15, 7 на D2, 5 на D14, 1 на D26, резистор D2 - 3V3");
         else if (zeros) STEP(1, 2, "На контакте 7 всё время 0: замыкание на землю или карта зависла. Выдерни USB на 3 секунды");
         else STEP(1, 2, "Ответ с мусором (0x%02X): плохой контакт или помехи, проверь землю и провод 5", r);
         return false;
@@ -126,6 +131,32 @@ static void umnt(void)
     if (card) { esp_vfs_fat_sdcard_unmount("/sd", card); card = NULL; }
     if (bus) { spi_bus_free(SPI2_HOST); bus = false; }
 }
+static void sd_cfg(sdmmc_host_t *h, sdmmc_slot_config_t *s, uint32_t khz)
+{
+    sdmmc_host_t h0 = SDMMC_HOST_DEFAULT(); sdmmc_slot_config_t s0 = SDMMC_SLOT_CONFIG_DEFAULT();
+    h0.flags = SDMMC_HOST_FLAG_1BIT; h0.max_freq_khz = khz; s0.width = 1; s0.flags |= SDMMC_SLOT_FLAG_INTERNAL_PULLUP;
+    *h = h0; *s = s0;
+    /* контакт 1 должен быть высоким, иначе карта уйдёт в SPI; прежние провода не мешают */
+    in_up(G(PIN_MOSI)); in_up(G(PIN_MISO));
+    gpio_reset_pin(G(PIN_CS)); gpio_set_level(G(PIN_CS), 1); gpio_set_direction(G(PIN_CS), GPIO_MODE_OUTPUT);
+}
+static esp_err_t mnt_sd(uint32_t khz)
+{
+    sdmmc_host_t h; sdmmc_slot_config_t s; esp_vfs_fat_mount_config_t m;
+    sd_cfg(&h, &s, khz);
+    memset(&m, 0, sizeof m); m.max_files = 1;
+    esp_err_t e = esp_vfs_fat_sdmmc_mount("/sd", &h, &s, &m, &card);
+    if (e) { card = NULL; return e; }
+    if (khz > 20000) {                        /* 40 МГц по проводам: прочитать 1 МБ, каждый блок проверяется контрольной суммой */
+        void *b = heap_caps_malloc(4096, MALLOC_CAP_DMA);
+        for (int i = 0; b && i < 256 && !e; i++) e = sdmmc_read_sectors(card, b, i * 8, 8);
+        heap_caps_free(b);
+        if (e) { umnt(); return ESP_ERR_INVALID_CRC; }
+    }
+    return e;
+}
+/* карта в этом режиме ответила: всё остальное уже не про провода */
+static bool answered(esp_err_t e) { return !e || e == ESP_FAIL || e == ESP_ERR_NO_MEM; }
 static esp_err_t mnt(uint32_t khz)
 {
     spi_bus_config_t b;
@@ -220,10 +251,18 @@ static bool card_check(uint32_t khz)
     umnt();
     memset(&C, 0, sizeof C);
     bool ok = false;
-    if (probe_lines()) {
-        esp_err_t e = mnt(khz);
-        if (e == ESP_ERR_NO_MEM && cN) {      /* отдать буфер, подключить карту, взять буфер из того, что осталось */
-            pool_free(); e = mnt(khz); pool_alloc(false);
+    bool refill = false;
+    esp_err_t e = mnt_sd(sdMax);
+    if (e == ESP_ERR_NO_MEM && cN) { pool_free(); refill = true; e = mnt_sd(sdMax); }   /* отдать буфер, подключить карту, взять из того, что осталось */
+    if (!answered(e) && sdMax > 20000) { e = mnt_sd(20000); if (answered(e)) sdMax = 20000; }
+    sdm = answered(e);
+    if (sdm) khz = sdMax;
+    else { in_up(G(15)); in_up(G(2)); }
+    cKhz = khz;
+    if (sdm || probe_lines()) {
+        if (!sdm) e = mnt(khz);
+        if (!sdm && e == ESP_ERR_NO_MEM && cN) {      /* отдать буфер, подключить карту, взять буфер из того, что осталось */
+            pool_free(); refill = true; e = mnt(khz);
         }
         if (e == ESP_FAIL) {
             STEP(4, 1, "Карта отвечает на %u МГц", (unsigned)(khz / 1000));
@@ -237,9 +276,10 @@ static bool card_check(uint32_t khz)
         } else {
             memcpy(C.name, card->cid.name, 7); C.name[7] = 0;
             for (char *p = C.name; *p; p++) if (*p < 32 || *p > 126 || *p == '"' || *p == '\\') *p = '?';
+            if (sdm && card->max_freq_khz && (uint32_t)card->max_freq_khz < khz) cKhz = khz = card->max_freq_khz;
             C.mid = card->cid.mfg_id; C.sn = card->cid.serial;
             C.mb = (uint64_t)card->csd.capacity * card->csd.sector_size / 1000000;
-            STEP(4, 1, "Карта работает на %u МГц", (unsigned)(khz / 1000));
+            STEP(4, 1, "Карта работает в режиме %s на %u МГц", sdm ? "SD" : "SPI", (unsigned)(khz / 1000));
             FATFS *fs; DWORD fr;
             FRESULT x = f_getfree("0:", &fr, &fs);
             if (x) STEP(5, 2, "Не читается таблица файлов (код %d)", x);
@@ -252,6 +292,7 @@ static bool card_check(uint32_t khz)
             }
         }
     }
+    if (refill) pool_alloc(false);
     return ok;
 }
 
@@ -266,16 +307,16 @@ static bool fmt_do(uint32_t khz)
     memset(&b, 0, sizeof b);
     b.mosi_io_num = PIN_MOSI; b.miso_io_num = PIN_MISO; b.sclk_io_num = PIN_CLK;
     b.quadwp_io_num = -1; b.quadhd_io_num = -1; b.max_transfer_sz = 4096;
-    if (spi_bus_initialize(SPI2_HOST, &b, SPI_DMA_CH1)) { snprintf(fmt_msg, sizeof fmt_msg, "Не запустилась связь с картой"); return false; }
+    if (!sdm && spi_bus_initialize(SPI2_HOST, &b, SPI_DMA_CH1)) { snprintf(fmt_msg, sizeof fmt_msg, "Не запустилась связь с картой"); return false; }
     sdspi_device_config_t d = SDSPI_DEVICE_CONFIG_DEFAULT();
     d.host_id = SPI2_HOST; d.gpio_cs = G(PIN_CS);
     sdmmc_host_t h = SDSPI_HOST_DEFAULT();
     h.max_freq_khz = khz;
-    sdspi_host_init();
-    esp_err_t e = sdspi_host_init_device(&d, &dev);
+    sdmmc_slot_config_t sc; esp_err_t e;
+    if (sdm) { sd_cfg(&h, &sc, sdMax); e = sdmmc_host_init(); if (!e) e = sdmmc_host_init_slot(h.slot, &sc); }
+    else { sdspi_host_init(); e = sdspi_host_init_device(&d, &dev); }
     if (!e) {
-        h.slot = dev;
-        gpio_pullup_en(G(PIN_MISO)); gpio_pullup_en(G(PIN_CS)); gpio_pullup_en(G(PIN_MOSI));
+        if (!sdm) { h.slot = dev; gpio_pullup_en(G(PIN_MISO)); gpio_pullup_en(G(PIN_CS)); gpio_pullup_en(G(PIN_MOSI)); }
         e = sdmmc_card_init(&h, &fc);
         if (!e) e = ff_diskio_get_drive(&drv);
         const UINT wn = 16384;
@@ -301,11 +342,17 @@ static bool fmt_do(uint32_t khz)
             ff_diskio_unregister(drv);
         }
         if (w) free(w);
-        sdspi_host_remove_device(dev);
+        if (!sdm) sdspi_host_remove_device(dev);
     } else snprintf(fmt_msg, sizeof fmt_msg, "Не запустилась связь с картой (%s)", esp_err_to_name(e));
-    sdspi_host_deinit();
-    spi_bus_free(SPI2_HOST);
+    if (sdm) sdmmc_host_deinit(); else { sdspi_host_deinit(); spi_bus_free(SPI2_HOST); }
     return good;
+}
+/* после ошибки: на 40 МГц сначала снизить частоту, иначе запустить карту заново */
+static void card_again(esp_err_t e, int k)
+{
+    sdmmc_host_t h = card->host;
+    if (sdm && sdMax > 20000 && e != ESP_ERR_TIMEOUT) { sdMax = cKhz = 20000; h.max_freq_khz = 20000; sdmmc_card_init(&h, card); }
+    else if (k) sdmmc_card_init(&h, card);
 }
 /* запись с повторами */
 static uint32_t werr;
@@ -320,7 +367,17 @@ static bool put(uint32_t sec, uint8_t *b, uint32_t n)
             e == ESP_ERR_INVALID_CRC ? "данные исказились на проводах" :
             e == ESP_ERR_TIMEOUT ? "карта не ответила вовремя" : esp_err_to_name(e));
         vTaskDelay(pdMS_TO_TICKS(5));
-        if (k) { sdmmc_host_t h = card->host; sdmmc_card_init(&h, card); }
+        card_again(e, k);
+    }
+    return false;
+}
+/* чтение с повторами */
+static bool get(uint32_t sec, void *b, uint32_t n)
+{
+    for (int k = 0; k < 4; k++) {
+        esp_err_t e = sdmmc_read_sectors(card, b, sec, n);
+        if (!e) return true;
+        vTaskDelay(pdMS_TO_TICKS(5)); card_again(e, k);
     }
     return false;
 }
