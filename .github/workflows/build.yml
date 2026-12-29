@@ -49,13 +49,18 @@ jobs:
           # эталон 1.0 менять нельзя
           echo "7a6839ef769665aaa2c3d5ed4e6baaf8  dso_fw/1.0.bin" | md5sum -c
           mkdir -p pub/dso
+          : > pub/dso/list.txt; : > pub/dso/list2.txt
           grep -v '^#' dso_fw/list.txt | grep '|' | while IFS='|' read -r v d t; do
-            v=$(echo $v); d=$(echo $d); t=$(echo $t); f="dso_fw/$v.bin"
+            v=$(echo $v); d=$(echo $d); t=$(echo $t); n=0
+            case "$v" in '!'*) n=1; v="${v#!}";; esac
+            f="dso_fw/$v.bin"
             [ -f "$f" ] || { echo "::error::нет файла $f"; exit 1; }
             M=$(md5sum "$f" | cut -d' ' -f1); cp "$f" pub/dso/$M.bin
-            echo "$v $M $(stat -c%s "$f") $d $t"
-          done > pub/dso/list.txt
-          cat pub/dso/list.txt
+            L="$v $M $(stat -c%s "$f") $d $t"
+            echo "$L" >> pub/dso/list2.txt
+            [ $n = 1 ] || echo "$L" >> pub/dso/list.txt   # старые сборки ESP не умеют ловить по RESET
+          done
+          cat pub/dso/list2.txt
           cp dso_fw/*.LICENSE.txt pub/dso/
           # для первой сборки ESP, она знала только одну прошивку
           echo "1.0 7a6839ef769665aaa2c3d5ed4e6baaf8 22212 2026-12-27 00:00" > pub/dso/version.txt

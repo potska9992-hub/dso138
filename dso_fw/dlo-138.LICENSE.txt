@@ -1,0 +1,4 @@
+DLO-138 1.0, автор ardyesp
+Исходники: https://github.com/ardyesp/DLO-138 (файл binaries/DLO-138_switches_1.0.bin, без изменений)
+Лицензия: GNU General Public License, версия 3, https://www.gnu.org/licenses/gpl-3.0.txt
+Полный текст лицензии: dlo-138.GPL-3.0.LICENSE.txt

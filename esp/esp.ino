@@ -66,7 +66,7 @@ static Preferences prefs;
 static SemaphoreHandle_t swdLock;
 static TaskHandle_t work;
 static volatile uint8_t job, busy, result, pct;   /* result: 0 нет, 1 хорошо, 2 ошибка */
-static char step_[120], msg_[240];
+static char step_[120], msg_[420];
 static char myMd5[36];
 static uint32_t eraseFrom, eraseTo;
 
@@ -81,12 +81,12 @@ static void say(int p, const char *f, ...)
 }
 static bool fail(const char *f, ...)
 {
-  char t[240]; va_list a; va_start(a, f); vsnprintf(t, sizeof t, f, a); va_end(a);
+  char t[420]; va_list a; va_start(a, f); vsnprintf(t, sizeof t, f, a); va_end(a);
   memcpy(msg_, t, sizeof t); result = 2; return false;
 }
 static bool good(const char *f, ...)
 {
-  char t[240]; va_list a; va_start(a, f); vsnprintf(t, sizeof t, f, a); va_end(a);
+  char t[420]; va_list a; va_start(a, f); vsnprintf(t, sizeof t, f, a); va_end(a);
   memcpy(msg_, t, sizeof t); result = 1; return true;
 }
 
@@ -361,7 +361,43 @@ static bool send_(int s, uint32_t len, uint32_t addr, const char *name)
 static uint32_t wb[512];                      /* страница чипа */
 static uint8_t  fb[2048];                     /* страница файла */
 
-static bool begin_chip(void) { say(2, "Подключаюсь к DSO"); return attach() && info(); }
+/* Прошивка может отключить себе SWD (DLO-138). Тогда ловим чип по кнопке RESET: пока она нажата,
+   программа не работает и SWD жив. Просим ядро остановиться на первой команде и ждём отпускания */
+static bool catch_(void)
+{
+  uint32_t id, v, t0 = millis();
+  bool armed = false;
+  say(3, "DSO не отвечает. Зажми на DSO кнопку RESET на секунду и отпусти");
+  while (millis() - t0 < 30000) {
+    for (int k = 0; k < 60; k++) {
+      half = 60; mIO = 1u << (k & 1 ? PIN_B : PIN_A); mCK = 1u << (k & 1 ? PIN_A : PIN_B);
+      if (wake(&id) && dpw(0, 0x1E) && dpw(8, 0) && dpw(4, 0x50000000)) {
+        bool up = false;
+        for (int i = 0; i < 50 && !up; i++) up = dpr(4, &v) && (v & 0xA0000000) == 0xA0000000;
+        if (up && w32(DEMCR, 1) && w32(DHCSR, 0xA05F0003)) {
+          if (!armed) say(4, "Вижу DSO, отпусти RESET");
+          armed = true;
+          if (r32(DHCSR, &v) && v >> 17 & 1 && !(r32(DHCSR, &v) && v >> 25 & 1)) {
+            /* программа могла успеть испортить настройку ножек: сбрасываем чип ещё раз, уже сами */
+            chip.id = id; chip.swapped = k & 1; chip.khz = 2000;
+            return reset_halt();
+          }
+        }
+      }
+      pins_off();
+    }
+    delay(1);
+  }
+  half = 60; mIO = 1u << PIN_A; mCK = 1u << PIN_B;
+  return fail("DSO не отвечает. Проверь: DSO включён, земля соединена, DIO на D21, CLK на D22, ST-Link отключён. Если всё верно, нажми ещё раз и по просьбе страницы зажми RESET на DSO");
+}
+static bool begin_chip(void)
+{
+  say(2, "Подключаюсь к DSO");
+  if (attach()) return info();
+  result = 0; msg_[0] = 0;
+  return catch_() && info();
+}
 /* md5 начала флеша: узнать, какая прошивка стоит */
 static bool chip_md5(uint32_t len, char *out)
 {
@@ -534,7 +570,7 @@ static bool ghlist(void)
 {
   uint32_t got; int k = 0;
   txt[0] = 0;
-  if (!fetch("dso/list.txt", to_txt, &got)) return false;
+  if (!fetch("dso/list2.txt", to_txt, &got)) return false;
   static gh_t t[NFW];
   memset(t, 0, sizeof t);
   char *sv = NULL;
@@ -620,7 +656,7 @@ static void worker(void *)
     bool chipjob = j != J_CHECK && j != J_OTA && j != J_LIST;
     if (chipjob) xSemaphoreTake(swdLock, portMAX_DELAY);
     switch (j) {
-      case J_CONNECT: if (begin_chip()) { which(); good("DSO на связи"); } break;
+      case J_CONNECT: if (begin_chip()) { which(); if (chip.halted) good("DSO поймана и остановлена. Теперь поставь прошивку или нажми «Сброс»"); else good("DSO на связи"); } break;
       case J_FLASH:   do_flash(S_WORK); break;
       case J_VERIFY:  do_verify(); break;
       case J_ERASE:   do_erase(); break;
@@ -831,7 +867,7 @@ static esp_err_t h_root(httpd_req_t *r)
 }
 static esp_err_t h_stat(httpd_req_t *r)
 {
-  char a[260], b[260];
+  char a[260], b[460];
   json(r);
   SEND("{\"busy\":%u,\"pct\":%u,\"step\":\"%s\",\"res\":%u,\"msg\":\"%s\",\"up\":%u,\"heap\":%u,\"dirty\":%u,\"store\":%d,\"part\":%d,",
        busy, pct, js(step_, a, sizeof a), result, js(msg_, b, sizeof b), U(millis() / 1000), U(ESP.getFreeHeap()), prefs.getBool("dirty", false), sp != NULL, esp_ota_get_running_partition()->size >= 0x1C0000);
@@ -936,12 +972,12 @@ static esp_err_t h_mem(httpd_req_t *r)
   if (!n || n > 0x100000) return text(r, "Неправильная длина");
   if (busy || xSemaphoreTake(swdLock, pdMS_TO_TICKS(500)) != pdTRUE) { httpd_resp_set_status(r, "503 Busy"); return text(r, "ESP занята"); }
   esp_err_t e = ESP_OK;
-  uint8_t keep = result; char km[240]; memcpy(km, msg_, sizeof km);
+  uint8_t keep = result; char km[420]; memcpy(km, msg_, sizeof km);
   bool ok = attach();
   uint32_t k = n < 1024 ? n / 4 : 256;
   ok = ok && rd(a, b, k);
   if (!ok) {
-    char t[240]; snprintf(t, sizeof t, "%s", chip.id ? "Эта память не читается (нет такого адреса или стоит защита)" : msg_);
+    char t[420]; snprintf(t, sizeof t, "%s", chip.id ? "Эта память не читается (нет такого адреса или стоит защита)" : msg_);
     httpd_resp_set_status(r, "409 No chip"); e = text(r, t);
   } else {
     if (file) raw_(r, "dso138_chip.bin"); else { httpd_resp_set_type(r, "application/octet-stream"); httpd_resp_set_hdr(r, "Cache-Control", "no-store"); }

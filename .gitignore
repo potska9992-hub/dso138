@@ -6,3 +6,5 @@ emu/__pycache__/
 out/*
 !out/.gitkeep
 stock.bin
+fw_snake/*.elf
+fw_snake/*.bin
