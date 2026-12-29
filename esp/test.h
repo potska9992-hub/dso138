@@ -134,7 +134,7 @@ static void ring_close(void)                  /* кусок собран: отд
   if (!X.open) return;
   X.open = false;
   if (X.drop_) return;
-  while (X.part < FPC) memset(cq[head % cN] + FR_DATA * X.part++, 0, FR_DATA);
+  while (X.part < FPC) zr4(cq[head % cN] + FR_DATA * X.part++, FR_DATA);
   cno[head % cN] = X.cur;
   head = head + 1;
   uint32_t f = (head - tail) * CH;   uint32_t h = (cN - 1) * CH / 2; if (f > h && X.fnow <= h) X.half = X.half + 1;
@@ -154,8 +154,8 @@ static void ring_put(uint32_t no, const uint32_t *d)
   }
   if (X.drop_) X.dropb = X.dropb + 1;
   else {
-    while (X.part < p) memset(cq[head % cN] + FR_DATA * X.part++, 0, FR_DATA);
-    memcpy(cq[head % cN] + FR_DATA * p, d, FR_DATA); X.part = p + 1;
+    while (X.part < p) zr4(cq[head % cN] + FR_DATA * X.part++, FR_DATA);
+    cp4(cq[head % cN] + FR_DATA * p, d, FR_DATA); X.part = p + 1;
   }
   if (p == FPC - 1) { ring_close(); if (c + 1 >= X.total) { X.fin = 1; xTaskNotifyGive(writer); } }
 }
@@ -358,7 +358,7 @@ static bool record(void)
   bool mem = spd < 0 || mem_ready();
   rep_head("ЗАПИСЬ С DSO НА КАРТУ");
   if (spd < 0) return recf("Сначала пройди тест «Провода»");
-  if (!mem) return recf("Мало памяти под буфер: свободно %u КБ, кусок %u КБ", UU(heap_caps_get_free_size(MALLOC_CAP_DMA) / 1024), UU(heap_caps_get_largest_free_block(MALLOC_CAP_DMA) / 1024));
+  if (!mem) return recf("Мало памяти под буфер: свободно %u КБ, кусок %u КБ", UU(ram_free()), UU(ram_big()));
   tl(0, "Проверяю карту");
   if (!card_ready()) return recf("%s", card_why());
   uint32_t total = (uint64_t)RATE * sec / CH;
@@ -393,9 +393,11 @@ static bool record(void)
     if (!a) { if (X.fin) break; if (X.dead) { why = (char *)"DSO перестал слать данные"; break; } ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(50)); continue; }
     if (a < 2 && !X.fin) { ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20)); a = head - tail; }
     uint32_t k = tail % cN, n = 1;
-    while (n < 4 && n < a && k + n < (uint32_t)cN && cq[k + n] == cq[k] + n * CH && cno[k + n] == cno[k] + n) n++;
+    bool ir = cir[k]; uint8_t *src = cq[k];
+    while (n < (ir ? (uint32_t)bncN : 4) && n < a && k + n < (uint32_t)cN && cir[k + n] == ir && (ir || cq[k + n] == cq[k] + n * CH) && cno[k + n] == cno[k] + n) n++;
+    if (ir) { for (uint32_t i = 0; i < n; i++) cp4(bnc + i * CH, cq[k + i], CH); src = bnc; }
     int64_t t = NOW();
-    bool ok = put(s0 + cno[k] * SPC, cq[k], n * SPC);
+    bool ok = put(s0 + cno[k] * SPC, src, n * SPC);
     uint32_t us = NOW() - t; bt += us; if (us > pmax) pmax = us; if (us > 50000) p50++; hist[us < 20000 ? 0 : us < 30000 ? 1 : us < 50000 ? 2 : us < 100000 ? 3 : 4]++;
     if (!ok) { wbad += n; if (++row > 5) why = (char *)"Карта не принимает запись"; } else row = 0;
     tail = tail + n; done += n; X.fnow = (head - tail) * CH;
@@ -589,7 +591,7 @@ static bool autotest(void)
     rep("ESP " FW_VER ", сборка %.8s, мост DSO %u", myMd5, UU(M.ver));
     rep("План: %s%s%s%sповторов %u, запись %u мин", KEEP.mask & 1 ? "провода, " : "", KEEP.mask & 2 ? "скорость карты, " : "", KEEP.mask & 4 ? "запись, " : "", KEEP.mask & 8 ? "проверка файла, " : "", UU(KEEP.reps), UU(recSec / 60));
   }
-  rep("Память: свободно %u КБ, цельный кусок %u КБ, буфер %u КБ", UU(ESP.getFreeHeap() / 1024), UU(heap_caps_get_largest_free_block(MALLOC_CAP_DMA) / 1024), UU(cN * CH / 1024));
+  rep("Память: свободно %u КБ, цельный кусок %u КБ, буфер %u КБ (%u + %u)", UU(ram_free()), UU(ram_big()), UU(cN * CH / 1024), UU(cD * CH / 1024), UU((cN - cD) * CH / 1024));
   if (resume && esp_reset_reason() != ESP_RST_SW) {
     KEEP.boots++;
     int r = esp_reset_reason();

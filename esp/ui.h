@@ -373,7 +373,7 @@ static const char *n_wifi(int i, char *b, int n)
     case 2: if (wifiOn) return "Страница 192.168.4.1"; return "";
     case 3: if (!wifiOn) return ""; if (on) snprintf(b, n, "Дом: %s", WiFi.SSID().c_str()); else snprintf(b, n, nnet ? "Дом: подключаюсь" : "Дом: сеть не записана"); return b;
     case 4: if (on) snprintf(b, n, "Страница %s", WiFi.localIP().toString().c_str()); return b;
-    default: snprintf(b, n, "Память %u КБ, кусок %u, буфер %u", UU(ESP.getFreeHeap() / 1024), UU(heap_caps_get_largest_free_block(MALLOC_CAP_DMA) / 1024), UU(cN * CH / 1024)); return b;
+    default: snprintf(b, n, "Память %u, кусок %u, буфер %u+%u", UU(ram_free()), UU(ram_big()), UU(cD * CH / 1024), UU((cN - cD) * CH / 1024)); return b;
   }
 }
 static int wifimenu(void)

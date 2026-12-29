@@ -376,8 +376,8 @@ static bool send_(int s, uint32_t len, uint32_t addr, const char *name)
 }
 
 /* ========================= задания ========================= */
-static uint32_t wb[512];                      /* страница чипа */
-static uint8_t  fb[2048];                     /* страница файла */
+static uint32_t *wb;                          /* страница чипа */
+static uint8_t  *fb;                          /* страница файла */
 
 /* Прошивка может отключить себе SWD (DLO-138). Тогда ловим чип по кнопке RESET: пока она нажата,
    программа не работает и SWD жив. Просим ядро остановиться на первой команде и ждём отпускания */
@@ -555,16 +555,17 @@ static bool fetch(const char *path, sink_t f, uint32_t *got)
     if (!h) return fail("Не хватило памяти для связи с GitHub");
     e = esp_http_client_open(h, 0);
   }
-  if (e) fail("Нет связи с GitHub: %s. Свободно памяти %u КБ, кусок %u КБ", esp_err_to_name(e), (unsigned)(ESP.getFreeHeap() / 1024), (unsigned)(ESP.getMaxAllocHeap() / 1024));
+  if (e) fail("Нет связи с GitHub: %s. Свободно памяти %u КБ, кусок %u КБ", esp_err_to_name(e), (unsigned)(heap_caps_get_free_size(MALLOC_CAP_8BIT) / 1024), (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) / 1024));
   else {
     esp_http_client_fetch_headers(h);
     int st = esp_http_client_get_status_code(h);
     if (st != 200) fail(st == 404 ? "На GitHub этого файла пока нет" : "GitHub ответил ошибкой %d", st);
     else {
-      static uint8_t b[2048];
-      int n;
-      ok = true;
-      while (ok && (n = esp_http_client_read(h, (char *)b, sizeof b)) > 0) { ok = f(*got, b, n); *got += n; }
+      uint8_t *b = (uint8_t *)malloc(2048);
+      int n = 0;
+      ok = b || fail("Не хватило памяти для загрузки");
+      while (ok && (n = esp_http_client_read(h, (char *)b, 2048)) > 0) { ok = f(*got, b, n); *got += n; }
+      free(b);
       if (ok && (n < 0 || !esp_http_client_is_complete_data_received(h))) ok = fail("Загрузка оборвалась, попробуй ещё раз");
     }
   }
@@ -710,7 +711,7 @@ static void worker(void *)
 }
 static bool start(int j)
 {
-  if (busy || T.run) return false;
+  if (busy || T.run || !work || !wb || !fb) return false;
   busy = 1; result = 0; pct = 0; job = j;
   xTaskNotifyGive(work);
   return true;
@@ -1067,6 +1068,10 @@ static void web_start(void)
 static void wifi_on(void)
 {
   pool_free(); umnt();                         /* память нужна Wi-Fi и связи с GitHub */
+  /* прошивальщик работает только вместе с Wi-Fi, без него память отдаём записи */
+  if (!wb) wb = (uint32_t *)malloc(2048);
+  if (!fb) fb = (uint8_t *)malloc(2048);
+  if (!work) xTaskCreatePinnedToCore(worker, "work", 10240, NULL, 3, &work, 1);
   WiFi.persistent(false);
   WiFi.setAutoReconnect(false);
   WiFi.mode(WIFI_AP_STA);
@@ -1082,6 +1087,8 @@ static void wifi_off(void)
   WiFi.disconnect(false); delay(50);
   WiFi.mode(WIFI_OFF);
   addSt = 0;
+  if (work) { vTaskDelete(work); work = NULL; delay(20); }
+  free(wb); free(fb); wb = NULL; fb = NULL;
   pool_alloc(false);
   wifiOn = false;
 }
@@ -1095,7 +1102,6 @@ void setup()
   slots_init(); nets_load();
   snprintf(myMd5, sizeof myMd5, "%s", ESP.getSketchMD5().c_str());
   swdLock = xSemaphoreCreateMutex();
-  xTaskCreatePinnedToCore(worker, "work", 10240, NULL, 3, &work, 1);
   setenv("TZ", "EET-2EEST,M3.5.0/3,M10.5.0/4", 1); tzset();
   pool_alloc(true);                            /* пока память не раздроблена */
   tst_init();

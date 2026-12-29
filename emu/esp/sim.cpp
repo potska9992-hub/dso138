@@ -92,7 +92,7 @@ enum{WL_CONNECTED=3,WL_IDLE=0,WIFI_SCAN_RUNNING=-1,WIFI_AP_STA=3,WIFI_AUTH_OPEN=
 struct IP{String toString(){return String("127.0.0.1");}};
 struct{int st=0;std::string s;uint32_t t=0;int sc=-2;uint32_t tb=0;bool okp=false;int status(){if(tb&&millis()-tb>1500){st=okp?3:0;tb=0;}return st;}String SSID(){return String(s);}IP localIP(){return IP();}int RSSI(){return -55;}int scanComplete(){if(sc==-1&&millis()-t>1200)sc=3;return sc;}void scanDelete(){sc=-2;}void scanNetworks(bool){sc=-1;t=millis();}String SSID(int i){const char*n[]={"Dom \"5\"","Sosed","Dom \"5\""};return String(n[i]);}int RSSI(int i){return -50-i*9;}int encryptionType(int i){return i==1?0:3;}void disconnect(bool){st=0;tb=0;}void begin(const char*a,const char*p){s=a;okp=!strcmp(p,"parol&1+2");tb=millis();if(!tb)tb=1;}int softAPgetStationNum(){return 0;}void persistent(bool){}void setAutoReconnect(bool){}int md=0;void mode(int m){extern void wifimem_(bool);if(m==3&&md!=3)wifimem_(1);if(m==9&&md==3)wifimem_(0);md=m;if(m==9)st=0;printf("WIFI %d\n",m);fflush(stdout);}int getMode(){return md;}void setSleep(bool){}void softAP(const char*,const char*){}}WiFi;
 struct{void begin(const char*){}void addService(const char*,const char*,int){}void end(){}}MDNS;static void configTzTime(const char*,const char*,const char*){}
-typedef struct TK{pthread_t t;pthread_mutex_t m;pthread_cond_t c;int n;}*TaskHandle_t;static __thread TK*self;static TK*mk(){TK*k=(TK*)calloc(1,sizeof(TK));pthread_mutex_init(&k->m,0);pthread_cond_init(&k->c,0);return k;}
+typedef struct TK{pthread_t t,th;void*sp;pthread_mutex_t m;pthread_cond_t c;int n;}*TaskHandle_t;static __thread TK*self;static TK*mk(){TK*k=(TK*)calloc(1,sizeof(TK));pthread_mutex_init(&k->m,0);pthread_cond_init(&k->c,0);return k;}
 #define pdMS_TO_TICKS(x)(x)
 #define portMAX_DELAY 0xffffffff
 #define pdTRUE 1
@@ -105,8 +105,8 @@ static void xTaskNotifyGive(TK*k){pthread_mutex_lock(&k->m);k->n++;pthread_cond_
 static void vTaskNotifyGiveFromISR(TK*k,int*){xTaskNotifyGive(k);}
 static uint32_t ulTaskNotifyTake(int,uint32_t ms){TK*k=xTaskGetCurrentTaskHandle();pthread_mutex_lock(&k->m);if(!k->n&&ms){timespec t;clock_gettime(CLOCK_REALTIME,&t);if(ms>1000000)ms=1000000;t.tv_nsec+=(ms%1000)*1000000L;t.tv_sec+=ms/1000+t.tv_nsec/1000000000;t.tv_nsec%=1000000000;pthread_cond_timedwait(&k->c,&k->m,&t);}int r=k->n;k->n=0;pthread_mutex_unlock(&k->m);return r;}
 struct A{void(*f)(void*);void*a;TK*k;};static void*tr(void*p){A a=*(A*)p;self=a.k;a.f(a.a);return 0;}
-extern void*stk_(int);static int xTaskCreatePinnedToCore(void(*f)(void*),const char*,int st,void*a,int,TaskHandle_t*h,int){void*sp=stk_(st);if(!sp)return 0;TK*k=mk();if(h)*h=k;pthread_t t;pthread_create(&t,0,tr,new A{f,a,k});pthread_detach(t);return 1;}
-static void vTaskDelete(void*){pthread_exit(0);}static void vTaskDelay(int n){delay(n);}
+extern void*stk_(int);static int xTaskCreatePinnedToCore(void(*f)(void*),const char*,int st,void*a,int,TaskHandle_t*h,int){void*sp=stk_(st);if(!sp)return 0;TK*k=mk();if(h)*h=k;pthread_t t;k->sp=sp;pthread_create(&t,0,tr,new A{f,a,k});k->th=t;pthread_detach(t);return 1;}
+static void vTaskDelete(TK*k){if(!k)pthread_exit(0);pthread_cancel(k->th);extern void unstk(TK*);unstk(k);}static void vTaskDelay(int n){delay(n);}
 typedef pthread_mutex_t*SemaphoreHandle_t;static SemaphoreHandle_t xSemaphoreCreateMutex(){auto*m=new pthread_mutex_t;pthread_mutex_init(m,0);return m;}
 static int xSemaphoreTake(SemaphoreHandle_t m,uint32_t ms){timespec t;clock_gettime(CLOCK_REALTIME,&t);if(ms>1000000)ms=1000000;t.tv_nsec+=(ms%1000)*1000000L;t.tv_sec+=ms/1000+t.tv_nsec/1000000000;t.tv_nsec%=1000000000;return !pthread_mutex_timedlock(m,&t);}static void xSemaphoreGive(SemaphoreHandle_t m){pthread_mutex_unlock(m);}
 typedef pthread_mutex_t portMUX_TYPE;
@@ -138,7 +138,7 @@ static int httpd_query_key_value(const char*q,const char*k,char*v,size_t n){std:
 static int httpd_req_get_hdr_value_str(httpd_req_t*r,const char*k,char*v,size_t n){size_t p=strcasestr(r->hdr.c_str(),k)?strcasestr(r->hdr.c_str(),k)-r->hdr.c_str():std::string::npos;if(p==std::string::npos)return 1;p=r->hdr.find(':',p)+2;snprintf(v,n,"%s",r->hdr.substr(p,1).c_str());r->hdr="";return 0;}
 static int httpd_req_recv(httpd_req_t*r,char*b,int n){int k=r->body.size()-r->bp;if(k>n)k=n;if(k>1000)k=1+rand()%k;memcpy(b,r->body.data()+r->bp,k);r->bp+=k;return k;}
 #include "emu2.inc"
-static void*rxs;void*stk_(int n){if(n==3072&&rxs)hfree(rxs);void*p=heap_caps_malloc(n,1);if(n==3072)rxs=p;return p;}
+void unstk(TK*k){hfree(k->sp);}static void*rxs;void*stk_(int n){if(n==3072&&rxs)hfree(rxs);void*p=heap_caps_malloc(n,1);if(n==3072)rxs=p;return p;}
 uint32_t ESPC::getFreeHeap(){return heap_caps_get_free_size(1);}
 void wifimem_(bool b){wifimem(b);}
 #include "body.inc"

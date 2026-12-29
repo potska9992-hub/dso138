@@ -9,7 +9,7 @@
 #define SD_KHZ   20000
 #define CH       8192u        /* кусок буфера */
 #define SPC      (CH / 512)
-#define MAXN     21           /* буфер до 160 КБ */
+#define MAXN     28           /* буфер до 160 КБ */
 #define POOLOK   17           /* меньше 128 КБ для записи мало */
 #define FN       "0:/DSOTEST.BIN"
 #define NSTEP 6
@@ -149,26 +149,59 @@ static esp_err_t mnt(uint32_t khz)
     return e;
 }
 /* ---------- буфер ---------- */
+/* Две части: обычная память, её карта берёт сама, и свободная память программ (IRAM). Вторую можно трогать
+   только целыми словами по 4 байта, а на карту она идёт через промежуточный кусок bnc */
 static uint8_t *cq[MAXN], *base[MAXN];
-static int cN, nbase;
-static void pool_free(void) { while (nbase) free(base[--nbase]); cN = 0; }
+static bool cir[MAXN];                        /* этот кусок в памяти программ */
+static int cN, nbase, cD;                     /* всего кусков, выделений, из них кусков в обычной памяти */
+static uint8_t *bnc; static int bncN;         /* промежуточный кусок и его размер в кусках */
 static int bootN;                             /* сколько кусков удалось взять сразу после включения */
-static bool noMem;                            /* карте не хватило памяти рядом с буфером */
+#ifndef SIM
+static bool in_iram(const void *p) { uint32_t a = (uint32_t)p; return a >= 0x40080000 && a < 0x400A0000; }
+#define IRAM_CAP (MALLOC_CAP_EXEC | MALLOC_CAP_32BIT)
+#endif
+static void cp4(void *d, const void *s, uint32_t n)       /* только словами: volatile не даст заменить на memcpy */
+{
+    volatile uint32_t *a = (volatile uint32_t *)d; const volatile uint32_t *b = (const volatile uint32_t *)s;
+    for (n /= 4; n; n--) *a++ = *b++;
+}
+static void zr4(void *d, uint32_t n) { volatile uint32_t *a = (volatile uint32_t *)d; for (n /= 4; n; n--) *a++ = 0; }
+static void pool_free(void)
+{
+    while (nbase) heap_caps_free(base[--nbase]);
+    if (bnc) heap_caps_free(bnc);
+    bnc = NULL; bncN = 0; cN = cD = 0;
+}
+static uint32_t ram_free(void) { return heap_caps_get_free_size(MALLOC_CAP_DMA) / 1024; }
+static uint32_t ram_big(void) { return heap_caps_get_largest_free_block(MALLOC_CAP_DMA) / 1024; }
 /* Буфер берёт всё, кроме запаса для карты и остальных. Запас сначала занимаем цельными кусками и в конце
    отпускаем: одной суммы свободного мало, карте нужен большой неразорванный кусок. boot: ещё и под стеки задач */
 static void pool_alloc(bool boot)
 {
     static const uint16_t keep[] = { 20480, 8192, 6144, 4608, 9216, 9216 };
     void *g[6]; int ng = boot ? 6 : 4;
+    uint8_t *ir[8]; int nir = 0;
     pool_free();
+    while (nir < 8) {
+        uint8_t *p = (uint8_t *)heap_caps_malloc(CH, IRAM_CAP);
+        if (!p) break;
+        if (!in_iram(p)) { heap_caps_free(p); break; }     /* это уже обычная память */
+        ir[nir++] = p;
+    }
     for (int i = 0; i < ng; i++) g[i] = heap_caps_malloc(keep[i], MALLOC_CAP_DMA);
+    if (nir) for (bncN = 2; bncN; bncN--) if ((bnc = (uint8_t *)heap_caps_malloc(bncN * CH, MALLOC_CAP_DMA))) break;
     for (uint32_t sz = CH * 4; sz >= CH; sz /= 2)
-        while (cN + sz / CH <= MAXN && heap_caps_get_free_size(MALLOC_CAP_DMA) > 3000 + sz) {
+        while (cN + sz / CH <= MAXN - 8 && heap_caps_get_free_size(MALLOC_CAP_DMA) > 3000 + sz) {
             uint8_t *p = (uint8_t *)heap_caps_malloc(sz, MALLOC_CAP_DMA);
             if (!p) break;
             base[nbase++] = p;
-            for (uint32_t o = 0; o < sz; o += CH) cq[cN++] = p + o;
+            for (uint32_t o = 0; o < sz; o += CH) { cir[cN] = false; cq[cN++] = p + o; }
         }
+    cD = cN;
+    for (int i = 0; i < nir; i++) {
+        if (!bnc || !cD) { heap_caps_free(ir[i]); continue; }
+        base[nbase++] = ir[i]; cir[cN] = true; cq[cN++] = ir[i];
+    }
     for (int i = 0; i < ng; i++) if (g[i]) heap_caps_free(g[i]);
     if (boot) bootN = cN;
 }
@@ -177,7 +210,7 @@ static void pool_alloc(bool boot)
 static uint8_t *bigb;
 static uint8_t *big_get(int *n)
 {
-    if (cN) { int k = 1; while (k < 4 && k < cN && cq[k] == cq[0] + k * CH) k++; *n = k; return cq[0]; }
+    if (cN) { int k = 1; while (k < 4 && k < cD && cq[k] == cq[0] + k * CH) k++; *n = k; return cq[0]; }
     for (*n = 4; *n; *n /= 2) if ((bigb = (uint8_t *)heap_caps_malloc(*n * CH, MALLOC_CAP_DMA))) return bigb;
     return NULL;
 }
@@ -190,7 +223,6 @@ static bool card_check(uint32_t khz)
     if (probe_lines()) {
         esp_err_t e = mnt(khz);
         if (e == ESP_ERR_NO_MEM && cN) {      /* отдать буфер, подключить карту, взять буфер из того, что осталось */
-            noMem = true;
             pool_free(); e = mnt(khz); pool_alloc(false);
         }
         if (e == ESP_FAIL) {
@@ -198,7 +230,7 @@ static bool card_check(uint32_t khz)
             STEP(5, 2, "Файловая система не читается: нужна FAT32 (не exFAT и не NTFS)");
         } else if (e == ESP_ERR_NO_MEM) {
             STEP(4, 2, "Карте не хватило памяти ESP: свободно %u КБ, цельный кусок %u КБ",
-                 (unsigned)(heap_caps_get_free_size(MALLOC_CAP_DMA) / 1024), (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_DMA) / 1024));
+                 (unsigned)ram_free(), (unsigned)ram_big());
         } else if (e) {
             STEP(4, 2, "На %u МГц связь срывается (%s). Попробуй частоту ниже или короче провода",
                  (unsigned)(khz / 1000), esp_err_to_name(e));

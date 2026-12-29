@@ -3,13 +3,16 @@
 static int64_t esp_timer_get_time(){timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return t.tv_sec*1000000LL+t.tv_nsec/1000;}
 static uint32_t esp_random(){return rand()*2u+1;}
 #define MALLOC_CAP_DMA 1
+#define MALLOC_CAP_8BIT 1
 /* куча как у ESP32: несколько отдельных областей, память дробится */
 static size_t RG[]={113000,72000,15000,5000};static std::map<size_t,size_t> frr;static std::map<void*,std::pair<size_t,size_t>>hm;static pthread_mutex_t hmu=PTHREAD_MUTEX_INITIALIZER;
 static void hinit(){if(frr.empty()&&hm.empty()){if(getenv("RG"))sscanf(getenv("RG"),"%zu,%zu,%zu,%zu",RG,RG+1,RG+2,RG+3);size_t o=1000000;for(size_t z:RG){frr[o]=z;o+=1000000;}}}
 static size_t heap_caps_get_free_size(int){pthread_mutex_lock(&hmu);hinit();size_t s=0;for(auto&q:frr)s+=q.second;pthread_mutex_unlock(&hmu);return s;}
 static size_t heap_caps_get_largest_free_block(int){pthread_mutex_lock(&hmu);hinit();size_t s=0;for(auto&q:frr)s=std::max(s,q.second);pthread_mutex_unlock(&hmu);return s;}
-static void*heap_caps_malloc(size_t n,int){n=(n+15)&~7;pthread_mutex_lock(&hmu);hinit();void*p=0;for(auto it=frr.begin();it!=frr.end();++it)if(it->second>=n){size_t a=it->first,z=it->second;frr.erase(it);if(z>n)frr[a+n]=z-n;p=malloc(n);hm[p]={a,n};break;}pthread_mutex_unlock(&hmu);return p;}
-static void hfree(void*p){if(!p)return;pthread_mutex_lock(&hmu);if(hm.count(p)){auto b=hm[p];hm.erase(p);size_t a=b.first,z=b.second;auto n=frr.lower_bound(a);if(n!=frr.end()&&a+z==n->first){z+=n->second;n=frr.erase(n);}if(n!=frr.begin()){auto q=std::prev(n);if(q->first+q->second==a){q->second+=z;z=0;}}if(z)frr[a]=z;}pthread_mutex_unlock(&hmu);free(p);}
+#define IRAM_CAP 99
+static size_t IRF=70000;static std::map<void*,size_t> irm;static bool in_iram(const void*p){return irm.count((void*)p);}
+static void*heap_caps_malloc(size_t n,int cap){if(cap==99){if(n>IRF)return 0;void*p=malloc(n);irm[p]=n;IRF-=n;return p;}n=(n+15)&~7;pthread_mutex_lock(&hmu);hinit();void*p=0;for(auto it=frr.begin();it!=frr.end();++it)if(it->second>=n){size_t a=it->first,z=it->second;frr.erase(it);if(z>n)frr[a+n]=z-n;p=malloc(n);hm[p]={a,n};break;}pthread_mutex_unlock(&hmu);return p;}
+static void hfree(void*p){if(!p)return;if(irm.count(p)){IRF+=irm[p];irm.erase(p);free(p);return;}pthread_mutex_lock(&hmu);if(hm.count(p)){auto b=hm[p];hm.erase(p);size_t a=b.first,z=b.second;auto n=frr.lower_bound(a);if(n!=frr.end()&&a+z==n->first){z+=n->second;n=frr.erase(n);}if(n!=frr.begin()){auto q=std::prev(n);if(q->first+q->second==a){q->second+=z;z=0;}}if(z)frr[a]=z;}pthread_mutex_unlock(&hmu);free(p);}
 static std::vector<void*>wm;static void wifimem(bool on){if(on){for(int i=0;i<60;i++)wm.push_back(heap_caps_malloc(1500,1));}else{for(size_t i=0;i<wm.size();i++)if(!HOLE||i%8)hfree(wm[i]);wm.clear();}}
 #define heap_caps_free hfree
 #define ESP_ERR_INVALID_CRC 0x109
