@@ -87,6 +87,13 @@ typedef struct {                /* переживает перезапуск, н
     char     msg[120];
     res_t    r;                 /* текущий или последний тест */
 } keep_t;
+/* запись журнала. Все типы должны стоять до первой функции: так требует Arduino IDE */
+typedef struct {
+    uint32_t magic, seq, crc, when;      /* when: местное время, секунды; 0 неизвестно */
+    uint32_t sn, freemb, clk, mid;
+    char     fs[8];
+    res_t    r;
+} rec_t;
 __NOINIT_ATTR keep_t K;
 
 #define NSTEP 6
@@ -750,12 +757,6 @@ static const char index_html[] =
 
 /* ---------- журнал: один тест на сектор флеша 4 КБ, самые старые затираются ---------- */
 #define LMAGIC 0x4C4F4735u
-typedef struct {
-    uint32_t magic, seq, crc, when;      /* when: местное время, секунды; 0 неизвестно */
-    uint32_t sn, freemb, clk, mid;
-    char     fs[8];
-    res_t    r;
-} rec_t;
 static_assert(sizeof(rec_t) <= 4096, "rec_t");
 static const esp_partition_t *lp;
 static const uint8_t *lmap;              /* журнал читается прямо из флеша, без остановки ядер */
