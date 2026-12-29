@@ -53,6 +53,7 @@ static void isr_tim2(void){TIM2->SR=0;if(mode==1)make();}
 #define ld0 ty[1]                          // сейчас на экране: верх и длина
 #define ld1 tl[1]
 static const uint32_t lv_q8[LV_NTB]={439,878,1755,4389,8777,17554,43886,87771,175543,438857,877714,1755429,4388571,8777143,17554286}; // замеров на столбик x256
+static uint8_t lvl_y[2];                  // линии уровней, 0 нет
 static struct{volatile uint8_t st,on,sweep;volatile uint16_t col;uint8_t low;uint32_t q,acc,left,wait;uint16_t mn,mx,fmn,fmx,lo,hi;}L; // st: 0 ждёт рисования, 1 ищет фронт, 2 набирает
 static uint8_t lv_y(int raw12){int p=(raw12>>2)-512-S.ofs+S.vpos;return clamp(LV_Y+LV_H/2-(p*41>>6),LV_Y,LV_Y+LV_H-1);}
 static void lv_col(void){uint32_t a=L.acc+L.q;L.left=((a>>8)-(L.acc>>8))&0xFFFFFF;L.acc=a;L.mn=4095;L.mx=0;}
@@ -78,7 +79,11 @@ static void lv_feed(const volatile uint16_t*p,int n){
 static void lv_arm(void){L.low=0;L.wait=L.q/256*LV_W;if(L.wait<20000)L.wait=20000;if(L.sweep)lv_begin();else L.st=1;}
 static void lv_grid(int a,int b){          // клетка в столбиках от a до b
  for(int i=1;i<12;i++)if(i*25>=a&&i*25<b)lcd_fill(LV_X+i*25,LV_Y,1,LV_H,C_GRID);
- for(int i=1;i<8;i++)lcd_fill(LV_X+a,LV_Y+i*16,b-a,1,C_GRID);}
+ for(int i=1;i<8;i++)lcd_fill(LV_X+a,LV_Y+i*16,b-a,1,C_GRID);
+ for(int k=0;k<2;k++)if(lvl_y[k])for(int x=a&~7;x<b;x+=8){int p=x<a?a:x,q=x+5<b?x+5:b;if(q>p)lcd_fill(LV_X+p,lvl_y[k],q-p,1,k?C_RED:C_YELLOW);}}
+static void lv_level(uint32_t v){
+ for(int k=0;k<2;k++,v>>=16){if(lvl_y[k])lcd_fill(LV_X,lvl_y[k],LV_W+1,1,0);uint32_t y=v&0xFFFF;lvl_y[k]=y>=LV_Y&&y<LV_Y+LV_H?y:0;}
+ if(L.on)lv_grid(0,LV_W);}
 static void lv_line(int i,int*pa,int*pb,uint8_t*y,uint8_t*l){
  int a=la0[i],b=la1[i],h=a,g=b;
  if(*pa>=0){if(h>*pb)h=*pb;if(g<*pa)g=*pa;} // соединяем с соседним столбиком
@@ -191,15 +196,17 @@ static void run(void){
  switch(w&255){
  case OP_FILL:{int w2=cb[2]&0xFFFF,h=cb[2]>>16;if(x<320&&y<240&&x+w2<=320&&y+h<=240)lcd_fill(x,y,w2,h,cb[3]);}break;
  case OP_TEXT:if(x<320&&y<=224)utext(x,y,(const char*)(cb+3),cb[2],cb[2]>>16,a);break;
- case OP_COLS:{int h=cb[2];const uint8_t*p=(const uint8_t*)(cb+4);uint16_t f=cb[3],b=cb[3]>>16;
+ case OP_COLS:{int h=cb[2]&255,gx=cb[2]>>8&255,gy=cb[2]>>16&255;const uint8_t*p=(const uint8_t*)(cb+4);uint16_t f=cb[3],b=cb[3]>>16;
   if(y+h<=240)for(uint32_t i=0;i<a&&x<320;i++,x++,p+=2){int q=p[0],r=p[1];if(r>=h)r=h-1;if(q>r)q=r;
-   lcd_fill(x,y,1,q,b);lcd_fill(x,y+q,1,r-q+1,f);lcd_fill(x,y+r+1,1,h-r-1,b);}}break;
+   lcd_fill(x,y,1,q,b);lcd_fill(x,y+q,1,r-q+1,f);lcd_fill(x,y+r+1,1,h-r-1,b);
+   if(gx&&gy){int m=x-LV_X,v=m%gx==0;if(v||m%4==0)for(int j=0;j<h;j+=v?4:gy)if(j<q||j>r)lcd_fill(x,y+j,1,1,C_GRID);}}}break;
  case OP_PINS:stream_stop();if(a){GPIOA->BSRR=(~cb[1]&7)<<20|(cb[1]&7)<<4;GPIOA->CRL=(GPIOA->CRL&0xF000FFFF)|0x01110000;us(50);}MB.pins=cb[1]+1;break;
  case OP_STREAM:if(a)stream_start(a,cb[1],cb[2]);else stream_stop();break;
  case OP_MARK:MB.mark=(DWT_CNT-tkey)/72;break;
  case OP_LED:if(a)GPIOA->BRR=0x8000;else GPIOA->BSRR=0x8000;break;
  case OP_LIVE:lv_show(a,cb[1]);break;
- case OP_EXIT:quit=1;break;}
+ case OP_EXIT:quit=1;break;
+ case OP_LVL:lv_level(cb[1]);break;}
  MB.tail=t+len;}
 static void sw_scan(void){                 // переключатели делителя и входа
  int v=clamp(4+3*sw3(adc2(2))+sw3(adc2(1)),4,12),c=2-sw3(adc2(3));uint32_t i=v|c<<8;
@@ -211,7 +218,7 @@ static void sw_scan(void){                 // переключатели дел�
 static void rec_init(void){
  for(uint32_t i=0;i<sizeof MB/4;i++)((vu32*)&MB)[i]=0;
  for(uint32_t i=0;i<sizeof MX/4;i++)((vu32*)&MX)[i]=0;
- SCB_DEMCR|=0x1000000;DWT_CNT=0;DWT_CTRL|=1;
+ MX.feat=1;SCB_DEMCR|=0x1000000;DWT_CNT=0;DWT_CTRL|=1;
  MB.clkhz=72000000;MB.ver=2|MV_SCOPE;MB.epoch=1;__asm volatile("dmb");MB.magic=MOST_MAGIC;}
 static void prio(int on){SCB_SHPR3=on?0xF0000000:0;NVIC_IPR(13)=on?0x10:0;NVIC_IPR(11)=on?0x20:0;NVIC_IPR(28)=on?0x40:0;}
 static void menu_run(void){
@@ -222,7 +229,7 @@ static void menu_run(void){
  GPIOA->CRL=(GPIOA->CRL&0x0FFFFFFF)|0x30000000;RCC_APB1ENR&=~2u;
  TIM1->SMCR=0;TIM1->CCER=0;TIM1->CCMR1=0;TIM1->PSC=71;TIM1->ARR=499;TIM1->EGR=1;TIM1->SR=0;TIM1->DIER=1;TIM1->CR1=1;
  RCC_APB2ENR|=0x1000;ADC1->CR2=1;prio(1);NVIC_ISER0=1u<<13|1u<<25|1u<<28;
- GPIOA->BSRR=0x8000;L.on=L.st=0;quit=0;mode=0;
+ GPIOA->BSRR=0x8000;L.on=L.st=0;lvl_y[0]=lvl_y[1]=0;quit=0;mode=0;
  MB.lcd=lcd_id;MB.st=0;MX.info=0;MX.ofs=S.ofs;MX.vpos=S.vpos;sw_scan();
  MB.tail=MB.head;MB.evn=0;lcd_fill(0,0,320,240,0);
  MB.epoch=MB.epoch+1;MB.ver=2;RDY_1;        // ESP видит поднятую TP11 и берёт экран

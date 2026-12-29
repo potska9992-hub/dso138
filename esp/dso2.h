@@ -1,8 +1,5 @@
 /* Меню «Запись» на экране DSO 2.0 */
 #pragma once
-static const uint16_t vs2[9] = { 500, 200, 100, 50, 20, 10, 5, 2, 1 };        /* вольт на деление, шаг 10 мВ */
-static int k_vs(uint32_t info) { int k = (int)(info & 255) - 4; return k < 0 ? 0 : k > 8 ? 8 : k; }
-static int pt_mv(int pt, uint32_t info) { return pt * 825 * (int)vs2[k_vs(info)] / 2048; }          /* точки от нуля в милливольты */
 static const char *vstr(int mv, char *b, int n)
 {
   int a = abs(mv); const char *s = mv < 0 ? "-" : "";
@@ -23,14 +20,22 @@ static const char *const mdName[3] = { "быстрый, 857 тыс/с", "дол�
 static const char *const lvT[LV_NTB] = { "50 мкс", "0.1 мс", "0.2 мс", "0.5 мс", "1 мс", "2 мс", "5 мс", "10 мс", "20 мс", "50 мс", "0.1 с", "0.2 с", "0.5 с", "1 с", "2 с" };
 static uint8_t lvTb = 7;
 static void u_live(int on) { uint32_t *p = u_get(2); p[0] = OP_LIVE | 2 << 8 | (uint32_t)on << 16; p[1] = lvTb; }
+static bool feat;                              /* DSO умеет сетку и линии уровней */
+static int lv_yy(int mv, uint32_t info, const most2_t *x) { int y = LV_Y + LV_H / 2 - ((mv_pt(mv, info) + (int)x->vpos) * 41 >> 6); return y < LV_Y || y >= LV_Y + LV_H ? 0xFFFF : y; }
+static void u_level(uint32_t info, const most2_t *x)
+{
+  if (!feat) return;
+  uint32_t a = aKind && aKind != AK_LO ? lv_yy(aHi, info, x) : 0xFFFF, b = aKind == AK_LO || aKind == AK_OUT ? lv_yy(aLo, info, x) : 0xFFFF;
+  uint32_t *p = u_get(2); p[0] = OP_LVL | 2 << 8; p[1] = a | b << 16;
+}
 static int live_screen(void)
 {
-  bool all = true, stop = false; uint32_t t = 0, lm = 0, info = R.h.info; most2_t x; char a[40], b[80], c[40];
+  bool all = true, stop = false; uint32_t t = 0, lm = 0, info = R.h.info, lv = 0; most2_t x; char a[40], b[80], c[40];
   memset(&x, 0, sizeof x); uGap = 15;
   int ret = 0;
   while (T.run && R.st == 1) {
     if (all) {
-      all = false; t = lm = 0;
+      all = false; t = lm = 0; lv = 0;
       u_fill(0, 0, 320, 22, CL_RED); u_text(8, 3, "ИДЁТ ЗАПИСЬ", CL_WHITE, CL_RED, 0, 20);
       u_fill(0, 22, 320, 218, 0); u_foot(stop ? "Останавливаю" : "OK метка  + - развёртка  SEL 1 с: стоп");
       u_live(1);
@@ -43,20 +48,22 @@ static int live_screen(void)
       if (x.info && x.info != info) {             /* переключили вольты или вход: записать, с какого места */
         info = x.info; uint32_t n = R.nch; if (n < NCHG) { R.chp[n] = x.infono * FR_DATA; R.chi[n] = info; R.nch = n + 1; }
       }
+      if (x.info && lv != x.info) { lv = x.info; u_level(info, &x); }
       vstr(pt_mv(x.lmin, info), a, sizeof a); vstr(pt_mv(x.lmax, info), c, sizeof c);
       snprintf(b, sizeof b, "Мин %s  Макс %s", a, c);
       u_text(8, 160, lvT[lvTb], CL_CYAN, 0, 8, 8); u_text(80, 160, b, CL_WHITE, 0, 29, 29);
       snprintf(b, sizeof b, "Осталось %s", tstr(e > s ? e - s : 0, a, sizeof a)); u_text(8, 178, b, CL_WHITE, 0, 38, 38);
       if (lo) snprintf(b, sizeof b, "Потеряно %u мс", UU(rec_ms((uint64_t)lo * FR_DATA, R.h.div2))); else snprintf(b, sizeof b, "Потеряно 0");
-      u_text(8, 196, b, lo ? CL_RED : CL_GREEN, 0, 20, 20);
-      snprintf(b, sizeof b, "Меток %u", UU(R.nm)); u_text(200, 196, b, CL_ORANGE, 0, 12, 12);
+      u_text(8, 196, b, lo ? CL_RED : CL_GREEN, 0, 16, 16);
+      if (E.kind) snprintf(b, sizeof b, "Меток %u, сами %u", UU(R.nm - R.na), UU(R.na)); else snprintf(b, sizeof b, "Меток %u", UU(R.nm));
+      u_text(144, 196, b, CL_ORANGE, 0, 21, 21);
     }
     if (lm && millis() - lm > 300) { lm = 0; u_fill(0, 216, 320, 2, 0); }
     int k = u_key(60);
     if (k == K_LOST) { ret = -2; break; }
     if (k == K_REDRAW) { all = true; continue; }
     if (stop) continue;
-    if (ISK(k, KEY_OK) && R.nm < NMARK) { R.m[R.nm] = X.next * FR_DATA; R.nm = R.nm + 1; u_fill(0, 216, 320, 2, CL_ORANGE); lm = millis(); t = 0; }
+    if (ISK(k, KEY_OK) && mark_add(X.next * FR_DATA, false)) { u_fill(0, 216, 320, 2, CL_ORANGE); lm = millis(); t = 0; }
     if (ISK(k, KEY_INC) && lvTb + 1 < LV_NTB) { lvTb++; u_live(1); t = 0; }
     if (ISK(k, KEY_DEC) && lvTb) { lvTb--; u_live(1); t = 0; }
     if (k == (KEY_SEL | EV_LONG << 8)) { stop = true; R.stop = 1; u_foot("Останавливаю"); }
@@ -89,42 +96,7 @@ static const char *n_rec(int i, char *b, int n)
   snprintf(b, n, "%s%*s %8s %-4s %*s%s", d, 11 - u8len(d), "", t, m, 8 - u8len(z), "", z);
   return b;
 }
-static int rec_view(void)                      /* вся запись на одном экране; 1: удалить */
-{
-  const head_t *h = &R.h; char a[40], b[100], c[40];
-  uint32_t ms = rec_ms((uint64_t)h->n * CH, h->div2);
-  for (;;) {
-    snprintf(b, sizeof b, "Запись %04u", UU(h->no));
-    u_clear(b, "OK удалить   SEL назад");
-    if (h->t0) { time_t q = h->t0; struct tm k; localtime_r(&q, &k); strftime(a, sizeof a, "%d.%m.%y %H:%M", &k); u_text(200, 3, a, CL_WHITE, CL_BLUE, 14, 14); }
-    int lo = h->lo, hi = h->hi; if (lo > hi) lo = 0, hi = 255;
-    int md = lo + hi, sp = hi - lo + 4; if (sp < 12) sp = 12;             /* размах с запасом; md удвоенный */
-    int top = (md + sp) / 2, z = (512 + h->ofs) / 4;
-    u_fill(9, 27, 302, 1, CL_DARK); u_fill(9, 156, 302, 1, CL_DARK);
-    for (int q = 0; q < 2; q++) {
-      uint32_t *p = u_get(4 + 75); p[0] = OP_COLS | 79 << 8 | 150u << 16; p[1] = (10 + q * 150) | 28 << 16; p[2] = 128; p[3] = CL_GREEN;
-      uint8_t *o = (uint8_t *)(p + 4);
-      for (int i = 0; i < 150; i++, o += 2) {
-        int L = R.col[(i + q * 150) * 2], H = R.col[(i + q * 150) * 2 + 1];
-        if (L > H) { o[0] = 127; o[1] = 127; continue; }
-        int y0 = (top - H) * 127 / sp, y1 = (top - L) * 127 / sp; o[0] = y0 < 0 ? 0 : y0; o[1] = y1 > 127 ? 127 : y1;
-      }
-    }
-    int yz = (top - z) * 127 / sp; if (yz >= 0 && yz < 128) { u_fill(2, 28 + yz, 7, 1, CL_YELLOW); u_fill(311, 28 + yz, 7, 1, CL_YELLOW); }   /* где ноль */
-    for (uint32_t i = 0; i < h->nm; i++) { int x = (uint64_t)R.m[i] * 300 / ((uint64_t)h->n * CH); u_fill(10 + (x > 299 ? 299 : x), 157, 1, 5, CL_ORANGE); }
-    for (uint32_t i = 0; i < h->ngap; i++) {                              /* здесь данные пропали */
-      uint64_t N = (uint64_t)h->n * CH; int x = (uint64_t)R.gp[i] * 300 / N, w = ((uint64_t)R.gp[i] + R.gl[i]) * 300 / N - x + 1;
-      if (x > 299) x = 299; if (x + w > 300) w = 300 - x;
-      u_fill(10 + x, 28, w, 128, CL_RED);
-    }
-    vstr(pt_mv(lo * 4 - 512 - h->ofs, h->info), a, sizeof a); vstr(pt_mv(hi * 4 - 512 - h->ofs, h->info), c, sizeof c);
-    snprintf(b, sizeof b, "Мин %s  Макс %s", a, c); u_text(8, 164, b, CL_WHITE, 0, 38, 38);
-    snprintf(b, sizeof b, "Длина %s, %s", dur_s(ms, a, sizeof a), mdName[h->mode]); u_text(8, 182, b, CL_CYAN, 0, 38, 38);
-    uint32_t lost = rec_ms((uint64_t)h->lost * FR_DATA, h->div2);
-    snprintf(b, sizeof b, "Меток %u, потеряно %u мс%s", UU(h->nm), UU(lost), h->state == 3 ? ", был обрыв" : h->nch ? ", вольты меняли" : ""); u_text(8, 200, b, h->lost ? CL_RED : CL_WHITE, 0, 38, 38);
-    for (;;) { int k = u_key(200); if (k == K_LOST) return -2; if (k == K_REDRAW) break; if (ISK(k, KEY_SEL)) return 0; if (ISK(k, KEY_OK)) return 1; }
-  }
-}
+#include "view.h"
 static int recs(void)
 {
   int at = 0; bool load = true;
@@ -136,7 +108,7 @@ static int recs(void)
     openNo = rl[r].no;
     e = run_test(TJ_OPEN, true); if (e) return e;
     if (T.ok != 1) continue;
-    e = rec_view(); if (e == -2) return e;
+    e = viewer(); if (e == -2) return e;
     if (e == 1) {
       int a = 0; char t[40]; snprintf(t, sizeof t, "Удалить запись %04d?", openNo);
       e = menu(t, 2, n_del, &a); if (e == -2) return e;
@@ -144,24 +116,140 @@ static int recs(void)
     }
   }
 }
+/* ---------- метки сами ---------- */
+static const char *const akName[5] = { "выключено", "выше уровня", "ниже уровня", "вне пределов", "сигнал пропал" };
+static int auN; static uint8_t auRow[5];       /* какие строки сейчас нужны: 0 вид, 1 верх, 2 низ, 3 пауза, 4 тишина, 5 живой сигнал */
+static void au_rows(void)
+{
+  auN = 0; auRow[auN++] = 0;
+  if (aKind && aKind != AK_LO) auRow[auN++] = 1;
+  if (aKind == AK_LO || aKind == AK_OUT) auRow[auN++] = 2;
+  if (aKind == AK_LOST) auRow[auN++] = 4; else if (aKind) auRow[auN++] = 3;
+  if (aKind) auRow[auN++] = 5;
+}
+static const char *lvl_s(int mv, char *b, int n) { int a = abs(mv); if (a < 1000) return vstr(mv, b, n); snprintf(b, n, "%s%d.%02d В", mv < 0 ? "-" : "", a / 1000, a % 1000 / 10); return b; }
+static const char *n_au(int i, char *b, int n)
+{
+  char v[30];
+  switch (auRow[i]) {
+    case 0: snprintf(b, n, "Вид: %s", akName[aKind]); break;
+    case 1: snprintf(b, n, "%s: %s", aKind == AK_OUT ? "Верх" : aKind == AK_LOST ? "Уровень, середина" : "Уровень", lvl_s(aHi, v, sizeof v)); break;
+    case 2: snprintf(b, n, "%s: %s", aKind == AK_OUT ? "Низ" : "Уровень", lvl_s(aLo, v, sizeof v)); break;
+    case 3: if (auPau[aPau] < 1000) snprintf(b, n, "Пауза между метками: 0.%u с", auPau[aPau] / 100); else snprintf(b, n, "Пауза между метками: %u с", auPau[aPau] / 1000); break;
+    case 4: snprintf(b, n, "Тишина дольше: %u мс", auTmo[aTmo]); break;
+    default: return "Поставить по живому сигналу";
+  }
+  return b;
+}
+static void x_au(bool all)
+{
+  static const char *const h[5][3] = { { "Меток сами не ставятся.", "OK меняет вид", "" }, { "Метка, когда сигнал поднялся", "выше уровня", "" },
+    { "Метка, когда сигнал опустился", "ниже уровня", "" }, { "Метка, когда сигнал вышел за верх", "или за низ", "" }, { "Метка, когда импульсы через уровень", "прекратились", "" } };
+  static uint8_t was = 9;
+  if (!all && was == aKind) return;
+  was = aKind; for (int i = 0; i < 2; i++) u_text(8, 152 + i * 18, h[aKind][i], CL_GRAY, 0, 38, 38);
+}
+static void au_save(void) { prefs.putInt("ak", aKind); prefs.putInt("ap", aPau); prefs.putInt("at", aTmo); prefs.putInt("ah", aHi); prefs.putInt("al", aLo); }
+static void au_fix(bool hi) { if (aKind == AK_OUT && aHi <= aLo) { if (hi) aLo = aHi - 10; else aHi = aLo + 10; } }   /* верх всегда выше низа */
+static int edit_mv(const char *title, int *v, bool hi)  /* уровень цифрами */
+{
+  bool all = true; int rp_ = 0; char a[30];
+  for (;;) {
+    if (all) { all = false; u_clear(title, "+ - меняют (держать)   OK готово"); }
+    u_text(120, 80, lvl_s(*v, a, sizeof a), CL_YELLOW, 0, 12, 12);
+    int k = u_key(200); if (k == K_LOST) return -2; if (k == K_REDRAW) { all = true; continue; }
+    if (ISK(k, KEY_OK) || ISK(k, KEY_SEL)) { au_fix(hi); return 0; }
+    int d = ISR_(k, KEY_INC) ? 1 : ISR_(k, KEY_DEC) ? -1 : 0; if (!d) continue;
+    rp_ = k >> 8 ? rp_ + 1 : 0;
+    int s = abs(*v + d) < 1000 ? 10 : 100; if (rp_ > 12) s *= 10;
+    *v = (*v + d * s) / s * s; if (*v > 50000) *v = 50000; if (*v < -50000) *v = -50000;
+  }
+}
+static int au_live(void)                       /* уровень по живой картинке: DSO меряет, на карту ничего не пишется */
+{
+  bool low = aKind == AK_LO, all = true, dirty = true; uint32_t t = 0, info = 0; most2_t x; char a[40], b[90], c[40]; int ret = 0, rp_ = 0;
+  memset(&x, 0, sizeof x);
+  if (!feat) return say_screen("Уровень меток", "Обнови DSO до новой сборки 2.0", CL_YELLOW);
+  if (!lk_stream(3, 0, 0)) return say_screen("Уровень меток", "DSO не начал измерять", CL_RED);
+  for (;;) {
+    if (all) { all = false; dirty = true; t = 0; u_clear("Уровень меток", aKind == AK_OUT ? "+ - уровень  SEL верх/низ  OK готово" : "+ - уровень (держать)   OK готово"); u_live(1); }
+    if (!t || millis() - t > 300) {
+      t = millis(); if (lk_take(100)) { lk_rd(MOST2_ADDR, (uint32_t *)&x, 7); lk_give(); }
+      if (x.info && x.info != info) { info = x.info; dirty = true; }
+      vstr(pt_mv(x.lmin, info), a, sizeof a); vstr(pt_mv(x.lmax, info), c, sizeof c);
+      snprintf(b, sizeof b, "Сигнал: от %s до %s", a, c); u_text(8, 160, b, CL_GREEN, 0, 38, 38);
+    }
+    if (dirty && info) {
+      dirty = false; u_level(info, &x);
+      if (aKind == AK_OUT) snprintf(b, sizeof b, "%s %s   %s %s", low ? " верх" : ">верх", lvl_s(aHi, a, sizeof a), low ? ">низ" : " низ", lvl_s(aLo, c, sizeof c));
+      else snprintf(b, sizeof b, "Уровень %s", lvl_s(low ? aLo : aHi, a, sizeof a));
+      u_text(8, 180, b, low ? CL_RED : CL_YELLOW, 0, 38, 38);
+      u_text(8, 199, lv_yy(low ? aLo : aHi, info, &x) == 0xFFFF ? "Линия за экраном: нажми + или -" : "", CL_GRAY, 0, 38, 38);
+    }
+    int k = u_key(60); if (k == K_LOST) { ret = -2; break; } if (k == K_REDRAW) { all = true; continue; }
+    if (ISK(k, KEY_OK) || k == (KEY_SEL | EV_LONG << 8)) break;
+    if (ISK(k, KEY_SEL)) { if (aKind == AK_OUT) { low = !low; dirty = true; } else break; }
+    int d = ISR_(k, KEY_INC) ? 1 : ISR_(k, KEY_DEC) ? -1 : 0; if (!d || !info) continue;
+    rp_ = k >> 8 ? rp_ + 1 : 0;
+    int *v = low ? &aLo : &aHi, st = 825 * (int)vs2[k_vs(info)] * 2 / 2048; if (st < 1) st = 1;      /* шаг: одна строка экрана */
+    if (lv_yy(*v, info, &x) == 0xFFFF) *v = pt_mv((*v > pt_mv(-x.vpos, info) ? 90 : -90) - x.vpos, info);      /* линия была за экраном: поставить у края */
+    else *v += d * st * (rp_ > 4 ? 4 : 1); if (*v > 50000) *v = 50000; if (*v < -50000) *v = -50000;
+    au_fix(!low); dirty = true;
+  }
+  u_live(0); u_flush(); lk_stream(0, 0, 0);
+  return ret;
+}
+static int au_menu(void)
+{
+  int at = 0;
+  for (;;) {
+    au_rows(); mExtra = x_au; int r = menu("Метки сами", auN, n_au, &at), e = 0; mExtra = NULL;
+    if (r < 0) return r == -2 ? r : 0;
+    switch (auRow[r]) {
+      case 0: aKind = (aKind + 1) % 5; au_fix(true); break;
+      case 1: e = edit_mv(aKind == AK_OUT ? "Верх" : "Уровень", &aHi, true); break;
+      case 2: e = edit_mv(aKind == AK_OUT ? "Низ" : "Уровень", &aLo, false); break;
+      case 3: aPau = (aPau + 1) % 5; break;
+      case 4: aTmo = (aTmo + 1) % 7; break;
+      case 5: e = au_live(); break;
+    }
+    au_save(); if (e == -2) return e;
+  }
+}
+static int clock_set(void)                     /* взять время по Wi-Fi и выключить его */
+{
+  bool was = wifiWant; int r = need_net("Часы");
+  if (r > 0) {
+    u_clear("Часы", "SEL назад"); u_text(8, 60, "Спрашиваю время в интернете", CL_WHITE, 0, 0, 38); r = 0;
+    configTzTime("EET-2EEST,M3.5.0/3,M10.5.0/4", "pool.ntp.org", "time.google.com");
+    uint32_t t0 = millis(); while (time(NULL) < 1700000000 && millis() - t0 < 20000 && !r) { int k = u_key(200); if (k == K_LOST) r = -2; if (ISK(k, KEY_SEL)) break; }
+    if (!r && time(NULL) < 1700000000 && millis() - t0 >= 20000) r = say_screen("Часы", "Время не пришло. Проверь, что в домашней сети есть интернет", CL_RED);
+  }
+  wifiWant = was;
+  return r;
+}
 /* ---------- настройки ---------- */
 static const char *n_set(int i, char *b, int n)
 {
   static const char *const d[4] = { "до остановки", "1 мин", "10 мин", "60 мин" };
   if (i == 0) snprintf(b, n, "Режим: %s", mdName[recMode]);
   if (i == 1) snprintf(b, n, "Длительность: %s", d[recDur]);
-  if (i == 2) return "Сервис: карта, прошивки, тесты";
+  if (i == 2) snprintf(b, n, "Метки сами: %s", akName[aKind]);
+  if (i == 3) { time_t t = time(NULL); struct tm k; localtime_r(&t, &k); if (t > 1700000000) strftime(b, n, "Часы: %d.%m.%Y %H:%M", &k); else snprintf(b, n, "Часы: не стоят, взять по Wi-Fi"); }
+  if (i == 4) return "Сервис: карта, прошивки, тесты";
   return b;
 }
 static int settings(void)
 {
   int at = 0;
   for (;;) {
-    int r = menu("Настройки", 3, n_set, &at), e = 0;
+    int r = menu("Настройки", 5, n_set, &at), e = 0;
     if (r < 0) return r == -2 ? r : 0;
     if (r == 0) { recMode = (recMode + 1) % 3; prefs.putInt("rmode", recMode); }
     if (r == 1) { recDur = (recDur + 1) & 3; prefs.putInt("rdur", recDur); }
-    if (r == 2) e = main_menu(true);
+    if (r == 2) e = au_menu();
+    if (r == 3) e = clock_set();
+    if (r == 4) e = main_menu(true);
     if (e == -2) return e;
   }
 }
@@ -181,7 +269,8 @@ static void x_rmain(bool all)
 }
 static void rec_ui(void)
 {
-  int at = 0;
+  int at = 0; uint32_t v = 0;
+  feat = lk_get(MOST2_ADDR + offsetof(most2_t, feat), &v) && v >= 1 && v < 100;
   if (T.run && (T.kind == TJ_DSO ? dso_rec() : test_screen()) == -2) return;
   for (;;) {
     if (!T.run) tst_start(TJ_CARD);

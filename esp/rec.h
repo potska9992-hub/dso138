@@ -29,6 +29,15 @@ static_assert(sizeof(head_t) == 512 && sizeof(tail_t) == 256, "rec");
 static const uint16_t recDiv[3] = { 2, 16, 171 };
 static uint8_t recMode = 0, recDur = 0;       /* настройки: режим; 0 до остановки, 1, 10, 60 минут */
 static const uint8_t durMin[4] = { 0, 1, 10, 60 };
+/* метки сами. Младший бит номера байта: 1 значит, что метка поставлена сама */
+enum { AK_OFF, AK_HI, AK_LO, AK_OUT, AK_LOST };
+static uint8_t aKind = AK_OFF, aPau = 1, aTmo = 2;   /* вид; номер паузы между метками; номер времени тишины */
+static int aHi = 15000, aLo = 9000;           /* уровни, мВ; для «сигнал пропал» нужен один, aHi */
+static const uint16_t auPau[5] = { 200, 1000, 5000, 10000, 30000 }, auTmo[7] = { 10, 20, 50, 100, 200, 500, 1000 };   /* мс */
+static const uint16_t vs2[9] = { 500, 200, 100, 50, 20, 10, 5, 2, 1 };        /* вольт на деление, шаг 10 мВ */
+static int k_vs(uint32_t info) { int k = (int)(info & 255) - 4; return k < 0 ? 0 : k > 8 ? 8 : k; }
+static int pt_mv(int pt, uint32_t info) { return pt * 825 * (int)vs2[k_vs(info)] / 2048; }          /* точки от нуля в милливольты */
+static int mv_pt(int mv, uint32_t info) { int d = 825 * (int)vs2[k_vs(info)]; int64_t v = (int64_t)mv * 2048; return (v + (v < 0 ? -d : d) / 2) / d; }
 static struct {
   volatile uint8_t st, stop;                  /* st: 0 нет, 1 пишем, 2 закрываем */
   volatile uint32_t nm, nch, total;
@@ -36,6 +45,8 @@ static struct {
   uint32_t gp[NGAP], gl[NGAP], ng;            /* где данные пропали и сколько байт */
   head_t h;                                   /* открытая или последняя запись */
   char fn[20];
+  uint32_t s0;                                /* первый сектор открытой записи */
+  volatile uint32_t na;                       /* сколько меток поставлено само */
   uint8_t col[600];                           /* вся запись на 300 столбиков */
 } R;
 typedef struct { uint16_t no; uint8_t mode, st; uint32_t n, nm, t0; } rl_t;
@@ -119,6 +130,54 @@ static bool ov_tail(uint32_t sb)              /* записать обзор б�
   oM0 = t->nm - oM0 > 56 ? oM0 + 56 : t->nm;
   return put(oS0 + fc_tail(sb) * SPC, oT, SPC);
 }
+static portMUX_TYPE rmx = portMUX_INITIALIZER_UNLOCKED;
+static bool mark_add(uint32_t pos, bool self)   /* зовут из двух задач */
+{
+  bool ok = false;
+  portENTER_CRITICAL(&rmx);
+  uint32_t n = R.nm;
+  if (n < (self ? NMARK - 64u : NMARK)) { R.m[n] = (pos & ~1u) | self; R.nm = n + 1; if (self) R.na = R.na + 1; ok = true; }   /* 64 места всегда остаются для ручных */
+  portEXIT_CRITICAL(&rmx);
+  return ok;
+}
+static void marks_sort(uint32_t *m, uint32_t n) { for (uint32_t i = 1; i < n; i++) { uint32_t v = m[i], j = i; for (; j && m[j - 1] > v; j--) m[j] = m[j - 1]; m[j] = v; } }
+/* ---------- метки сами: проверяется каждый замер ---------- */
+static struct { uint8_t kind; int th, tl; bool in, live; int8_t side; uint8_t ne; uint32_t hold, pause, tmo, last, info; } E;
+static void au_level(uint32_t info)           /* уровни в единицах замера */
+{
+  E.info = info;
+  int h = (mv_pt(aHi, info) + 512 + R.h.ofs) / 4, l = (mv_pt(aLo, info) + 512 + R.h.ofs) / 4;
+  E.th = E.kind == AK_LO ? 999 : h; E.tl = E.kind == AK_HI ? -1 : l;
+}
+static void au_begin(void)
+{
+  memset(&E, 0, sizeof E); E.kind = aKind; E.in = true; R.na = 0;
+  uint32_t bps = rec_bps(R.h.mode); E.pause = (uint64_t)bps * auPau[aPau] / 1000; E.tmo = (uint64_t)bps * auTmo[aTmo] / 1000;
+  au_level(R.h.info);
+}
+static void au_feed(uint32_t pos, const uint8_t *o, const volatile uint32_t *w)   /* 128 пар по 64 байта */
+{
+  uint32_t info = R.nch ? R.chi[R.nch - 1] : R.h.info;
+  if (info != E.info) { au_level(info); E.in = true; E.live = false; E.ne = 0; E.hold = pos + rec_bps(R.h.mode) / 2; }   /* переключили вольты: щелчок не событие */
+  for (int i = 0; i < 128; i++, o += 2, pos += 64) {
+    int lo = o[0], hi = o[1];
+    if (lo > hi) { E.last = pos; continue; }
+    if (E.kind != AK_LOST) {
+      if (hi <= E.th && lo >= E.tl) { E.in = false; continue; }
+      if (!E.in && pos >= E.hold) {
+        uint32_t k = 0; for (; k < 63; k++) { int v = w[(i * 64 + k) / 4] >> (k & 3) * 8 & 255; if (v > E.th || v < E.tl) break; }
+        mark_add(pos + k, true);
+      }
+      E.in = true; E.hold = pos + 64 + E.pause;
+      continue;
+    }
+    bool dn = lo <= E.th - 2, up = hi >= E.th + 2; int8_t s = dn && up ? 2 : dn ? -1 : up ? 1 : 0;
+    bool edge = s == 2 || (s && E.side && E.side != 2 && s != E.side);
+    if (s) E.side = s;
+    if (edge) { if (pos - E.last > E.tmo) E.ne = 0; E.last = pos; if (E.ne < 200) E.ne++; if (E.ne >= 4) E.live = true; }
+    else if (E.live && pos - E.last > E.tmo) { E.live = false; E.ne = 0; if (E.last >= E.hold) { mark_add(E.last + 64, true); E.hold = pos + E.pause; } }
+  }
+}
 /* учесть кусок данных oD; src может быть в памяти программ, поэтому только словами. miss: каких посылок нет */
 static bool ov_chunk(const uint8_t *src, uint8_t miss)
 {
@@ -142,6 +201,7 @@ static bool ov_chunk(const uint8_t *src, uint8_t miss)
     }
     oL2[(g * 2 + j) * 2] = L; oL2[(g * 2 + j) * 2 + 1] = H; tab_push(L, H);
   }
+  if (E.kind) au_feed(oD * CH, oT + 256 + k * 256, (const volatile uint32_t *)src);
   oD++;
   bool ok = true;
   if (oD % SBD == 0) ok = ov_tail(oD / SBD - 1);
@@ -160,6 +220,7 @@ static bool put_head(uint32_t s0)             /* заголовок, метки,
 static const char *rec_close(int state)
 {
   bool ok = true;
+  marks_sort(R.m, R.nm);
   R.h.n = oD; R.h.nm = R.nm; R.h.nch = R.nch; R.h.ngap = R.ng; R.h.state = state;
   if (oD % SBD) { for (uint32_t i = 256 + oD % SBD * 256; i < CH; i += 2) { oT[i] = 255; oT[i + 1] = 0; } if (state == 2) ok = ov_tail(oD / SBD); }
   if (oTc) { uint32_t k = R.h.tk; R.h.tk = 1; tab_push(255, 0); if (R.h.tk == 1) R.h.tk = k; else R.h.tk = k * 2; }
@@ -275,7 +336,7 @@ static bool rec_real(void)
   if (lk_get(MOST2_ADDR + offsetof(most2_t, ofs), &v)) R.h.ofs = (int32_t)v;
   if (lk_get(MOST2_ADDR + offsetof(most2_t, vpos), &v)) R.h.vpos = (int32_t)v;
   time_t t = time(NULL); R.h.t0 = t > 1700000000 ? (uint32_t)t : 0;
-  ov_begin(s0); R.total = D;
+  ov_begin(s0); R.total = D; au_begin();
   if (!put_head(s0)) { rb_give(); return recf("%s", cerr); }
   buf = (cN - 1) * CH; head = 0; tail = 0;
   writer = xTaskGetCurrentTaskHandle(); ulTaskNotifyTake(pdTRUE, 0);
@@ -323,7 +384,7 @@ static bool rec_real(void)
   tl(0, "Запись %04d", no);
   tl(1, "Длина %u:%02u.%u", UU(len / 60000), UU(len / 1000 % 60), UU(len % 1000 / 100));
   { char z[20]; tl(2, "Размер %s", size_s(oD, z, sizeof z)); }
-  tl(3, "Меток: %u", UU(R.h.nm));
+  if (R.na) tl(3, "Меток: %u, из них сами: %u", UU(R.h.nm), UU(R.na)); else tl(3, "Меток: %u", UU(R.h.nm));
   tl(4, "%cПотеряно %u мс", R.h.lost ? 2 : 1, UU(lost));
   if (e) return recf("%s", e);
   if (why[0]) return recf("%s. Что успел, сохранил", why);
@@ -355,7 +416,7 @@ static bool rec_fix(uint32_t s0, uint64_t size)
   if (!ns) { f_unlink(R.fn); rep("Запись %04u пустая, удалена", UU(R.h.no)); return false; }
   tail_ok(s0, ns - 1); tail_t *t = (tail_t *)oT;
   uint32_t nm = t->nm, nn = t->n, inf = t->info, lost = t->lost;
-  ov_begin(s0); R.nm = R.nch = 0;
+  ov_begin(s0); R.nm = R.nch = 0; E.kind = 0;
   for (uint32_t g = 0; g < ns / 32; g++, sb += 32) {
     if (!rd_sec(s0 + fc_l2(g) * SPC, oL2, SPC / 2)) memset(oL2, 0, 4096);
     for (uint32_t i = 0; i < GRD * 2; i++) tab_push(oL2[i * 2], oL2[i * 2 + 1]);
@@ -407,8 +468,10 @@ static bool job_open(void)
   if (!card_ready()) return recf("%s", card_why());
   if (!rb_take()) return recf("Мало памяти");
   bool ok = rec_open_file(openNo, &s0, &z) && R.h.tn && R.h.tn <= NTAB && R.h.nm <= NMARK && R.h.nch <= NCHG && R.h.ngap <= NGAP && rd_sec(s0 + SPC, oTb, 8) && rd_sec(s0 + 1, oT, 7);
+  R.s0 = s0;
   if (ok) {
-    memcpy(R.m, oT, R.h.nm * 4);
+    memcpy(R.m, oT, R.h.nm * 4); marks_sort(R.m, R.h.nm);
+    for (uint32_t i = 0; i < R.h.nch; i++) { R.chp[i] = ((uint32_t *)(oT + 4 * 512))[i * 2]; R.chi[i] = ((uint32_t *)(oT + 4 * 512))[i * 2 + 1]; }
     for (uint32_t i = 0; i < R.h.ngap; i++) { R.gp[i] = ((uint32_t *)(oT + 5 * 512))[i * 2]; R.gl[i] = ((uint32_t *)(oT + 5 * 512))[i * 2 + 1]; }
     uint32_t tn = R.h.tn;
     for (uint32_t c = 0; c < 300; c++) {

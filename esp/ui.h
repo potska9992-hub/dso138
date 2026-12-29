@@ -283,7 +283,7 @@ static int files(void)
 static const char *n_fmt(int i, char *, int) { return i ? "Да, стереть всё и форматировать" : "Нет, назад"; }
 static const char *n_card(int i, char *, int)
 {
-  static const char *t[5] = { "Что за карта, сколько свободно", "Файлы", "Скорость", "Форматировать", "Проверить новую карту, 18 мин" }; return t[i];
+  static const char *t[5] = { "Что за карта, сколько свободно", "Файлы", "Скорость", "Форматировать", "Проверить новую карту, 13 мин" }; return t[i];
 }
 static int cardmenu(void)
 {

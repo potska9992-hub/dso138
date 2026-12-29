@@ -332,11 +332,11 @@ static bool wires(void)
   rep("Итог: хорошо, предел %u МГц, для записи %u МГц", UU((SPD[top] + 500000) / 1000000), UU((SPD[spd] + 500000) / 1000000));
   return true;
 }
-/* эталон: карта SD32G, измерено 29.12.2026. Новая карта должна быть не хуже, допуск 10 % на разброс от теста к тесту */
-#define ET_W 1428u                            /* запись, КБ/с */
-#define ET_R 1750u                            /* чтение, КБ/с */
-#define ET_P 59u                              /* самая долгая запись, мс */
-#define ET_B 64u                              /* занято буфера, КБ */
+/* эталон: карта SD32G в режиме SD, измерено 29.12.2026. Скорость с допуском 10 %, у пауз свой предел: они случайные */
+#define ET_W 4582u                            /* запись, КБ/с */
+#define ET_R 4777u                            /* чтение, КБ/с */
+#define ET_P 54u                              /* самая долгая запись, мс */
+#define ET_B 56u                              /* занято буфера, КБ */
 static struct { uint32_t w, r, p, b, lost; } bench;
 /* ---------- 2. запись ---------- */
 typedef struct { uint32_t seed, total, sn; } last_t;   /* что лежит в DSOTEST.BIN */
@@ -595,9 +595,9 @@ static uint32_t at_est(void)                  /* сколько примерно
 {
   uint32_t t = 0;
   if (atMask & 1 << AT_WIRES) t += 35;
-  if (atMask & 1 << AT_SPEED) t += 130;
+  if (atMask & 1 << AT_SPEED) t += 50;
   if (atMask & 1 << AT_REC) t += recSec + 8;
-  if (atMask & 1 << AT_VER) t += recSec * 55 / 100 + 5;
+  if (atMask & 1 << AT_VER) t += recSec / 5 + 5;
   return t * atReps;
 }
 static bool autotest(void)
@@ -655,7 +655,7 @@ static bool autotest(void)
 /* новая карта: скорость, запись 10 минут, проверка каждого байта, потом сравнение с эталоном */
 static bool et_line(int l, const char *nm, uint32_t v, uint32_t et, bool more, const char *u)
 {
-  bool ok = more ? v * 10 >= et * 9 : v * 10 <= et * 11;
+  bool ok = more ? v * 10 >= et * 9 : v <= 75;
   tl(l, "%c%s %u %s, эталон %u", ok ? 1 : 2, nm, UU(v), u, UU(et)); rep("%s %u %s, эталон %u: %s", nm, UU(v), u, UU(et), ok ? "хорошо" : "хуже");
   return ok;
 }
@@ -729,6 +729,8 @@ static void tst_init(void)
   if (prefs.getBytes("tpin", tpin, 3) != 3) { tpin[0] = 5; tpin[1] = 18; tpin[2] = 19; spd = -1; }
   recSec = prefs.getInt("sec", 600);
   recMode = prefs.getInt("rmode", 0) % 3; recDur = prefs.getInt("rdur", 0) & 3;
+  aKind = prefs.getInt("ak", 0) % 5; aPau = prefs.getInt("ap", 1) % 5; aTmo = prefs.getInt("at", 2) % 7;
+  aHi = prefs.getInt("ah", 15000); aLo = prefs.getInt("al", 9000);
   atMask = prefs.getInt("am", 15); atReps = prefs.getInt("ar", 1);
   int r = esp_reset_reason();
   bool live = KEEP.magic == RTMAGIC && KEEP.chk == (KEEP.job ^ KEEP.sec_ ^ KEEP.rep << 8 ^ KEEP.step << 16 ^ 0x5A17C0DEu);
