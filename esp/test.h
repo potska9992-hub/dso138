@@ -339,8 +339,8 @@ static bool mem_ready(void)
     wifiBack = true; wifiWant = false; tl(0, "Выключаю Wi-Fi: нужна память");
     for (int i = 0; i < 500 && wifiOn; i++) delay(10);
   }
-  if (!cN) pool_alloc(POOLRES);
-  if (cN < POOLOK && !fresh) {
+  if (!cN) pool_alloc(false);
+  if (cN < POOLOK && cN + 1 < bootN && !fresh) {   /* после перезапуска будет больше */
     tl(0, "Освобождаю память, пара секунд");
     if (card_ready()) rep_save();
     keep_set(curJob);
@@ -529,7 +529,7 @@ static bool job_format(void)
   rep_head("ФОРМАТИРОВАНИЕ");
   umnt(); fmt_msg[0] = 0; pool_free();
   bool ok = fmt_do(SD_KHZ);
-  if (!wifiOn) pool_alloc(POOLRES);
+  if (!wifiOn) pool_alloc(false);
   rep("%s", fmt_msg); tclr("Форматирование");
   if (card_check(SD_KHZ) && ok) { card_lines(); tl(4, "\1Карта отформатирована"); rps = 0; return true; }
   tl(4, "\2%s", ok ? card_why() : fmt_msg);
@@ -589,7 +589,7 @@ static bool autotest(void)
     rep("ESP " FW_VER ", сборка %.8s, мост DSO %u", myMd5, UU(M.ver));
     rep("План: %s%s%s%sповторов %u, запись %u мин", KEEP.mask & 1 ? "провода, " : "", KEEP.mask & 2 ? "скорость карты, " : "", KEEP.mask & 4 ? "запись, " : "", KEEP.mask & 8 ? "проверка файла, " : "", UU(KEEP.reps), UU(recSec / 60));
   }
-  rep("Память: свободно %u КБ, буфер %u КБ", UU(ESP.getFreeHeap() / 1024), UU(cN * CH / 1024));
+  rep("Память: свободно %u КБ, цельный кусок %u КБ, буфер %u КБ", UU(ESP.getFreeHeap() / 1024), UU(heap_caps_get_largest_free_block(MALLOC_CAP_DMA) / 1024), UU(cN * CH / 1024));
   if (resume && esp_reset_reason() != ESP_RST_SW) {
     KEEP.boots++;
     int r = esp_reset_reason();
@@ -636,6 +636,11 @@ static void tst_loop(void *)
     while (!T.job) ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
     int j = T.job; T.job = TJ_NONE; curJob = j;
     bool ok = false;
+    if (fresh) {                              /* после перезапуска дождаться, пока DSO ответит */
+      uint32_t v = 0;
+      for (int i = 0; i < 150 && !(lk_get(MOFF(magic), &v) && v == MOST_MAGIC); i++) delay(100);
+      delay(300); lk_poll();
+    }
     switch (j) {
       case TJ_WIRES:  ok = wires(); break;
       case TJ_REC:    ok = record(); break;

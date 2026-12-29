@@ -1082,7 +1082,7 @@ static void wifi_off(void)
   WiFi.disconnect(false); delay(50);
   WiFi.mode(WIFI_OFF);
   addSt = 0;
-  pool_alloc(POOLRES);
+  pool_alloc(false);
   wifiOn = false;
 }
 void setup()
@@ -1097,7 +1097,7 @@ void setup()
   swdLock = xSemaphoreCreateMutex();
   xTaskCreatePinnedToCore(worker, "work", 10240, NULL, 3, &work, 1);
   setenv("TZ", "EET-2EEST,M3.5.0/3,M10.5.0/4", 1); tzset();
-  pool_alloc(POOLRES + 18000);                 /* пока память не раздроблена; 18 КБ на задачи ниже */
+  pool_alloc(true);                            /* пока память не раздроблена */
   tst_init();
   xTaskCreatePinnedToCore(ui_loop, "ui", 8192, NULL, 2, NULL, 0);
 }

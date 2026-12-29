@@ -331,7 +331,7 @@ static const char *n_fw(int i, char *b, int n)
   if (!i) { snprintf(b, n, "ESP: %s", strcmp(ghEsp.md5, myMd5) ? "есть новая, поставить" : "стоит последняя"); return b; }
   gh_t *g = &fw[i - 1]; snprintf(b, n, "DSO: %s  %s", g->ver, g->about); return b;
 }
-static int fwmenu(void)
+static int fwmenu_(void)
 {
   int at = 0, r = need_net();
   if (r <= 0) return r;
@@ -354,6 +354,14 @@ static int fwmenu(void)
     if (r) return r;
     if (result == 2 && (r = say_screen("Не получилось", msg_, CL_RED))) return r;
   }
+}
+/* Wi-Fi нужен только здесь: включается при входе, при выходе возвращается как было */
+static int fwmenu(void)
+{
+  bool was = wifiWant;
+  int r = fwmenu_();
+  if (!dsoGone) wifiWant = was;
+  return r;
 }
 /* ---------- Wi-Fi ---------- */
 static const char *n_wifi(int i, char *b, int n)

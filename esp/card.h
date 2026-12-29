@@ -10,7 +10,6 @@
 #define CH       8192u        /* кусок буфера */
 #define SPC      (CH / 512)
 #define MAXN     21           /* буфер до 160 КБ */
-#define POOLRES  40000        /* сколько памяти оставить остальным */
 #define POOLOK   17           /* меньше 128 КБ для записи мало */
 #define FN       "0:/DSOTEST.BIN"
 #define NSTEP 6
@@ -142,7 +141,7 @@ static esp_err_t mnt(uint32_t khz)
     d.host_id = SPI2_HOST; d.gpio_cs = G(PIN_SDCS);
     esp_vfs_fat_mount_config_t m;
     memset(&m, 0, sizeof m);              /* сама карта никогда не форматируется */
-    m.max_files = 2;
+    m.max_files = 1;                      /* файлы открываем напрямую, этот запас только ест память */
     gpio_pullup_en(G(PIN_MISO)); gpio_pullup_en(G(PIN_SDCS)); gpio_pullup_en(G(PIN_MOSI));
     e = esp_vfs_fat_sdspi_mount("/sd", &h, &d, &m, &card);
     if (e) { card = NULL; umnt(); }
@@ -153,16 +152,25 @@ static esp_err_t mnt(uint32_t khz)
 static uint8_t *cq[MAXN], *base[MAXN];
 static int cN, nbase;
 static void pool_free(void) { while (nbase) free(base[--nbase]); cN = 0; }
-static void pool_alloc(uint32_t reserve)
+static int bootN;                             /* сколько кусков удалось взять сразу после включения */
+static bool noMem;                            /* карте не хватило памяти рядом с буфером */
+/* Буфер берёт всё, кроме запаса для карты и остальных. Запас сначала занимаем цельными кусками и в конце
+   отпускаем: одной суммы свободного мало, карте нужен большой неразорванный кусок. boot: ещё и под стеки задач */
+static void pool_alloc(bool boot)
 {
+    static const uint16_t keep[] = { 20480, 8192, 6144, 4608, 9216, 9216 };
+    void *g[6]; int ng = boot ? 6 : 4;
     pool_free();
+    for (int i = 0; i < ng; i++) g[i] = heap_caps_malloc(keep[i], MALLOC_CAP_DMA);
     for (uint32_t sz = CH * 4; sz >= CH; sz /= 2)
-        while (cN + sz / CH <= MAXN && heap_caps_get_free_size(MALLOC_CAP_DMA) > reserve + sz) {
+        while (cN + sz / CH <= MAXN && heap_caps_get_free_size(MALLOC_CAP_DMA) > 3000 + sz) {
             uint8_t *p = (uint8_t *)heap_caps_malloc(sz, MALLOC_CAP_DMA);
             if (!p) break;
             base[nbase++] = p;
             for (uint32_t o = 0; o < sz; o += CH) cq[cN++] = p + o;
         }
+    for (int i = 0; i < ng; i++) if (g[i]) heap_caps_free(g[i]);
+    if (boot) bootN = cN;
 }
 
 /* большой кусок для чтения подряд: берём из буфера, если он занят заранее; *n сколько там кусков по 8 КБ */
@@ -181,9 +189,16 @@ static bool card_check(uint32_t khz)
     bool ok = false;
     if (probe_lines()) {
         esp_err_t e = mnt(khz);
+        if (e == ESP_ERR_NO_MEM && cN) {      /* отдать буфер, подключить карту, взять буфер из того, что осталось */
+            noMem = true;
+            pool_free(); e = mnt(khz); pool_alloc(false);
+        }
         if (e == ESP_FAIL) {
             STEP(4, 1, "Карта отвечает на %u МГц", (unsigned)(khz / 1000));
             STEP(5, 2, "Файловая система не читается: нужна FAT32 (не exFAT и не NTFS)");
+        } else if (e == ESP_ERR_NO_MEM) {
+            STEP(4, 2, "Карте не хватило памяти ESP: свободно %u КБ, цельный кусок %u КБ",
+                 (unsigned)(heap_caps_get_free_size(MALLOC_CAP_DMA) / 1024), (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_DMA) / 1024));
         } else if (e) {
             STEP(4, 2, "На %u МГц связь срывается (%s). Попробуй частоту ниже или короче провода",
                  (unsigned)(khz / 1000), esp_err_to_name(e));

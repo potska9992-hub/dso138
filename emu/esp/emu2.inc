@@ -2,15 +2,20 @@
 #undef free
 static int64_t esp_timer_get_time(){timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return t.tv_sec*1000000LL+t.tv_nsec/1000;}
 static uint32_t esp_random(){return rand()*2u+1;}
-size_t HEAP=205000;static std::map<void*,size_t>hm;static pthread_mutex_t hmu=PTHREAD_MUTEX_INITIALIZER;
 #define MALLOC_CAP_DMA 1
-static size_t heap_caps_get_free_size(int){return HEAP;}
-static size_t heap_caps_get_largest_free_block(int){return HEAP;}static void*heap_caps_malloc(size_t n,int){pthread_mutex_lock(&hmu);void*p=0;if(n<=HEAP){p=malloc(n);hm[p]=n;HEAP-=n;}pthread_mutex_unlock(&hmu);return p;}
-static void hfree(void*p){pthread_mutex_lock(&hmu);if(hm.count(p)){HEAP+=hm[p];hm.erase(p);}pthread_mutex_unlock(&hmu);free(p);}
+/* куча как у ESP32: несколько отдельных областей, память дробится */
+static size_t RG[]={113000,72000,15000,5000};static std::map<size_t,size_t> frr;static std::map<void*,std::pair<size_t,size_t>>hm;static pthread_mutex_t hmu=PTHREAD_MUTEX_INITIALIZER;
+static void hinit(){if(frr.empty()&&hm.empty()){if(getenv("RG"))sscanf(getenv("RG"),"%zu,%zu,%zu,%zu",RG,RG+1,RG+2,RG+3);size_t o=1000000;for(size_t z:RG){frr[o]=z;o+=1000000;}}}
+static size_t heap_caps_get_free_size(int){pthread_mutex_lock(&hmu);hinit();size_t s=0;for(auto&q:frr)s+=q.second;pthread_mutex_unlock(&hmu);return s;}
+static size_t heap_caps_get_largest_free_block(int){pthread_mutex_lock(&hmu);hinit();size_t s=0;for(auto&q:frr)s=std::max(s,q.second);pthread_mutex_unlock(&hmu);return s;}
+static void*heap_caps_malloc(size_t n,int){n=(n+15)&~7;pthread_mutex_lock(&hmu);hinit();void*p=0;for(auto it=frr.begin();it!=frr.end();++it)if(it->second>=n){size_t a=it->first,z=it->second;frr.erase(it);if(z>n)frr[a+n]=z-n;p=malloc(n);hm[p]={a,n};break;}pthread_mutex_unlock(&hmu);return p;}
+static void hfree(void*p){if(!p)return;pthread_mutex_lock(&hmu);if(hm.count(p)){auto b=hm[p];hm.erase(p);size_t a=b.first,z=b.second;auto n=frr.lower_bound(a);if(n!=frr.end()&&a+z==n->first){z+=n->second;n=frr.erase(n);}if(n!=frr.begin()){auto q=std::prev(n);if(q->first+q->second==a){q->second+=z;z=0;}}if(z)frr[a]=z;}pthread_mutex_unlock(&hmu);free(p);}
+static std::vector<void*>wm;static void wifimem(bool on){if(on){for(int i=0;i<60;i++)wm.push_back(heap_caps_malloc(1500,1));}else{for(size_t i=0;i<wm.size();i++)if(!HOLE||i%8)hfree(wm[i]);wm.clear();}}
 #define heap_caps_free hfree
 #define ESP_ERR_INVALID_CRC 0x109
 #define ESP_ERR_TIMEOUT 0x107
-static const char*esp_err_to_name(int){return "ESP_X";}
+#define ESP_ERR_NO_MEM 0x101
+static const char*esp_err_to_name(int e){return e==0x101?"ESP_ERR_NO_MEM":"ESP_X";}
 typedef int gpio_num_t;
 enum{GPIO_MODE_INPUT,GPIO_MODE_OUTPUT,GPIO_PULLUP_ONLY,GPIO_PULLDOWN_ONLY,GPIO_FLOATING,GPIO_INTR_ANYEDGE};
 static void gpio_reset_pin(int){}static void gpio_set_direction(int,int){}static void gpio_set_pull_mode(int,int){}static void gpio_pullup_en(int){}static void gpio_set_intr_type(int,int){}static void gpio_install_isr_service(int){}static void gpio_intr_enable(int){}
@@ -33,8 +38,9 @@ typedef struct{int host_id,gpio_cs;}sdspi_device_config_t;
 #define SDSPI_DEVICE_CONFIG_DEFAULT() {0,0}
 typedef struct{bool format_if_mount_failed;int max_files;}esp_vfs_fat_mount_config_t;
 static FATFS fs_;static sdmmc_card_t cd;
-static int esp_vfs_fat_sdspi_mount(const char*,sdmmc_host_t*h,void*,void*,sdmmc_card_t**c){if(f_mount(&fs_,"0:",1))return -1;cd.host=*h;strcpy(cd.cid.name,"SD32G");sdmmc_card_init(h,&cd);*c=&cd;return 0;}
-static void esp_vfs_fat_sdcard_unmount(const char*,sdmmc_card_t*){f_mount(0,"0:",0);}
+static std::vector<void*> mm;static void munm(){for(void*p:mm)hfree(p);mm.clear();}
+static int esp_vfs_fat_sdspi_mount(const char*,sdmmc_host_t*h,void*,void*,sdmmc_card_t**c){for(int n:{20000,4200,1200,900}){void*p=heap_caps_malloc(n,1);if(!p){munm();return 0x101;}mm.push_back(p);}if(f_mount(&fs_,"0:",1)){munm();return -1;}cd.host=*h;strcpy(cd.cid.name,"SD32G");sdmmc_card_init(h,&cd);*c=&cd;return 0;}
+static void esp_vfs_fat_sdcard_unmount(const char*,sdmmc_card_t*){munm();f_mount(0,"0:",0);}
 typedef int sdspi_dev_handle_t;static int sdspi_host_init(){return 0;}static int sdspi_host_init_device(void*,int*h){*h=1;return 0;}static int sdspi_host_remove_device(int){return 0;}static int sdspi_host_deinit(){return 0;}
 static int ff_diskio_get_drive(BYTE*d){*d=0;return 0;}static void ff_diskio_register_sdmmc(int,sdmmc_card_t*k){k->csd.capacity=CAP;}static void ff_diskio_unregister(int){}
 static void card_init(int mb){CAP=mb*2048;if(getenv("RST")){img=fopen("card.img","r+");return;}img=fopen("card.img","w+");ftruncate(fileno(img),CAP*512L);static uint8_t w[65536];MKFS_PARM m={FM_FAT32,2,0,0,2048};int e=f_mkfs("0:",&m,w,sizeof w);FATFS f;FIL x;UINT n;f_mount(&f,"0:",1);const char*nm[]={"FOTO1.JPG","README.TXT","MUSIC.MP3"};for(int i=0;i<3;i++){f_open(&x,(std::string("0:/")+nm[i]).c_str(),FA_WRITE|FA_CREATE_ALWAYS);for(int k=0;k<=i*5;k++)f_write(&x,w,60000,&n);f_close(&x);}f_mkdir("0:/PAPKA");f_mount(0,"0:",0);printf("mkfs %d\n",e);}
@@ -115,3 +121,4 @@ static int spi_bus_add_device(int,spi_device_interface_config_t*d,spi_device_han
 static int spi_device_transmit(spi_device_handle_t h,spi_transaction_t*t){int n=t->length/8;uint8_t*o=(uint8_t*)t->rx_buffer;memset(o,255,n);
  if(armed&&dmaL>0){int k=dmaL<n?(int)dmaL:n;static long c;bool slip=SLIP&&++c%SLIP==0;if(slip)k-=1;u32 a=dmaA;memcpy(o,tg.ram+(a-0x20000000),k);if(slip)for(int i=n-1;i>0;i--)o[i]=o[i]<<3|o[i-1]>>5;dmaA=a+k;if(h->hz>MAXHZ&&rand()%3==0)o[rand()%n]^=8;usleep(n*8*1000000LL/h->hz);if((dmaL-=k)==0){armed=false;dmaTC=1;}}else usleep(n*8*1000000LL/h->hz);return 0;}
 #define free hfree
+#define malloc(n) heap_caps_malloc(n,1)
